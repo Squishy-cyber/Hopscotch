@@ -17,6 +17,14 @@
 static inline FontGlyph* TextUtils_findGlyph(Font* font, uint16_t ch) {
     // Fast path: ASCII codepoints go through a direct LUT, skipping the linear scan.
     if (128 > ch) return font->glyphLUT[ch];
+    if (font->glyphsSorted) {
+        uint32_t first=0,end=font->glyphCount;
+        while (first<end) {
+            uint32_t mid=first+(end-first)/2;
+            if (font->glyphs[mid].character<ch) first=mid+1; else end=mid;
+        }
+        return first<font->glyphCount && font->glyphs[first].character==ch ? &font->glyphs[first] : nullptr;
+    }
     repeat(font->glyphCount, i) {
         if (font->glyphs[i].character == ch) return &font->glyphs[i];
     }
@@ -76,6 +84,25 @@ static inline int32_t TextUtils_utf8AdvanceCodepoints(const char* str, int32_t b
         codepointsToSkip--;
     }
     return pos;
+}
+
+/* Same boundary walk as utf8AdvanceCodepoints, for an already terminated
+ * argument. Character-at/copy need not scan the entire source just to seek a
+ * short prefix. This also preserves how malformed continuation runs advance. */
+static inline const char* TextUtils_utf8SkipCString(const char* str, int32_t codepointsToSkip) {
+    const char* p = str;
+    while (*p && codepointsToSkip > 0) {
+        ++p;
+        while (*p && ((uint8_t)*p & 0xC0) == 0x80) ++p;
+        --codepointsToSkip;
+    }
+    return p;
+}
+
+static inline int32_t TextUtils_utf8HeadBytes(const char* str) {
+    int32_t length = 0;
+    while (length < 4 && str[length]) ++length;
+    return length;
 }
 
 static inline int32_t TextUtils_utf8CodepointCount(const char* str, int32_t byteLen) {
@@ -168,10 +195,15 @@ static inline void PreprocessedText_free(PreprocessedText pt) {
 // Uses a fused single-pass approach: scans for # and only allocates if one is found.
 static inline PreprocessedText TextUtils_preprocessGmlText(const char* text) {
     PreprocessedText ret = {0};
+    const char* firstHash = strchr(text, '#');
+    if (firstHash == nullptr) {
+        ret.text = text;
+        return ret;
+    }
     int32_t len = (int32_t) strlen(text);
 
     // Scan until we find a #
-    for (int32_t i = 0; len > i; i++) {
+    for (int32_t i = (int32_t)(firstHash - text); len > i; i++) {
         if (text[i] == '#') {
             // Found one - allocate and process from here
             char* result = (char *)safeMalloc(len + 1);

@@ -29,4 +29,16 @@ void vLogError(const char* fmt, va_list va);
 void logDebug(const char* fmt, ...);
 void vLogDebug(const char* fmt, va_list va);
 
+// Runtime performance switch: errors remain available; routine arguments
+// are not evaluated when quiet mode is active.
+bool logIsQuiet(void);
+#ifndef BS_LOG_IMPLEMENTATION
+#define logInfo(...) do { if (!logIsQuiet()) (logInfo)(__VA_ARGS__); } while (0)
+#define logWarn(...) do { if (!logIsQuiet()) (logWarn)(__VA_ARGS__); } while (0)
+#define logDebug(...) do { if (!logIsQuiet()) (logDebug)(__VA_ARGS__); } while (0)
+#define vLogInfo(...) do { if (!logIsQuiet()) (vLogInfo)(__VA_ARGS__); } while (0)
+#define vLogWarn(...) do { if (!logIsQuiet()) (vLogWarn)(__VA_ARGS__); } while (0)
+#define vLogDebug(...) do { if (!logIsQuiet()) (vLogDebug)(__VA_ARGS__); } while (0)
+#endif
+
 #endif /* _BS_LOG_H */

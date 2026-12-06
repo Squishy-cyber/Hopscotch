@@ -179,6 +179,8 @@ typedef struct VMContext VMContext;
 #define BUILTINFUNC_DEFINED
 typedef RValue (*BuiltinFunc)(VMContext* ctx, RValue* args, int32_t argCount);
 #endif
+// Native handlers return false before making changes to request bytecode fallback.
+typedef bool (*NativeScriptFunc)(VMContext* ctx, RValue* outResult);
 
 typedef struct {
     char* key;
@@ -251,6 +253,11 @@ struct VMContext {
     // Cold: init-only or rare lookups
     BuiltinEntry* builtinMap;
     bool registeredBuiltinFunctions;
+    NativeScriptFunc* nativeScriptsByCodeIndex;
+    uint64_t* nativeCodeFingerprints; // raw CODE signatures, before operand rewriting
+    uint64_t nativeGeneration;       // invalidates cached bindings across reset/reused VM addresses
+    bool registeredNativeScripts;
+    uint32_t nativeScriptCount;
     // funcName -> codeIndex hash map (stb_ds)
     CodeIndexByNameEntry* codeIndexByName;
     // codeName -> CodeLocals* hash map (stb_ds)
@@ -325,6 +332,11 @@ void VM_registerBuiltin(VMContext* ctx, const char* name, BuiltinFunc func);
 #define VM_registerBuiltin(ctx,name,func) VM_registerBuiltin(ctx,name,(BuiltinFunc)func)
 #endif
 BuiltinFunc VM_findBuiltin(VMContext* ctx, const char* name);
+bool VM_registerNativeScript(VMContext* ctx, const char* codeName, NativeScriptFunc func);
+NativeScriptFunc VM_findNativeScript(const VMContext* ctx, int32_t codeIndex);
+void VM_registerNativeScripts(VMContext* ctx);
+void VM_setArrayElement(VMContext* ctx,RValue* slot,int32_t index,RValue value);
+bool VM_compareValues(RValue left,RValue right,uint8_t comparisonKind);
 
 char* VM_getVariableNameByVarId(VMContext* ctx, int32_t varId);
 RValue VM_structGetVariableByVarId(Instance* structInst, int32_t varId, int32_t arrayIndex);

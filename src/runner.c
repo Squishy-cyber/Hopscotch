@@ -1,4 +1,5 @@
 #include "runner.h"
+#include "video_player.h"
 #include "data_win.h"
 #include "instance.h"
 #include "renderer.h"
@@ -15,7 +16,37 @@
 
 #include "debug_overlay.h"
 #include "gettime.h"
+#include "performance.h"
+#include "draw_event_cache.h"
 #include "stb_ds.h"
+
+#ifdef ENABLE_GLES1
+#include "platformdefs.h"
+#include "gl_legacy/gl_legacy_gles1.h"
+#include "gl_legacy/gles1_room_pack.h"
+#include "gl_legacy/gl_legacy_renderer.h"
+#include "tile_traversal_cull.h"
+
+static TileCullRect Runner_tileCullView(void) {
+    TileCullRect view={0};
+    static int enabled=-1;
+    if (enabled<0) {
+        const char* value=getenv("BUTTERSCOTCH_TILE_CULL");
+        enabled=!value || strcmp(value,"0")!=0;
+    }
+    if (enabled && gfx==LEGACY_GL &&
+        GLLegacyGLES1_visibleBounds(&view.left,&view.top,&view.right,&view.bottom)) {
+        view.valid=isfinite(view.left)&&isfinite(view.top)&&isfinite(view.right)&&isfinite(view.bottom)&&
+                   view.left<=view.right && view.top<=view.bottom;
+    }
+    return view;
+}
+
+static TileCullRect Runner_roomTileBounds(const RoomTile* tile,float offsetX,float offsetY) {
+    return tileCullRect((float)tile->x+offsetX,(float)tile->y+offsetY,
+                        tile->width,tile->height,tile->scaleX,tile->scaleY);
+}
+#endif
 
 // ===[ Runtime Layer Teardown Helpers ]===
 void Runner_freeRuntimeLayer(RuntimeLayer* runtimeLayer) {
@@ -469,7 +500,13 @@ static void Runner_executeResolvedEvent(Runner* runner, Instance* instance, int3
     }
 #endif
 
+    if (eventType == EVENT_DRAW && bsProfileEnabled) {
+        const char* profileCodeName = codeId >= 0 && (uint32_t)codeId < runner->dataWin->code.count
+            ? runner->dataWin->code.entries[codeId].name : "<unknown>";
+        BSProfile_drawEventCodeBegin(codeId, profileCodeName);
+    }
     executeCode(runner, instance, codeId);
+    if (eventType == EVENT_DRAW) BSProfile_drawEventEnd();
 
     vm->currentEventType = savedEventType;
     vm->currentEventSubtype = savedEventSubtype;
@@ -693,9 +730,42 @@ static int compareDrawables(const void* a, const void* b) {
     return compareDrawKeys(&drawKeyA, &drawKeyB);
 }
 
+static ptrdiff_t Runner_legacyTileElementBlock(RuntimeLayerElement* elements,size_t count,
+                                               RoomTile* tiles,uint32_t tileCount) {
+    if(!tileCount || count<tileCount)return -1;
+    size_t first=0;
+    while(first<count && elements[first].type!=RuntimeLayerElementType_Tile) {
+        if(bsProfileEnabled)++bsProfile.assetElementSteps;++first;
+    }
+    if(first>count-tileCount)return -1;
+    for(uint32_t j=0;j<tileCount;++j) {
+        if(bsProfileEnabled)++bsProfile.assetElementSteps;
+        if(elements[first+j].type!=RuntimeLayerElementType_Tile || elements[first+j].tileElement!=&tiles[j])return -1;
+    }
+    return (ptrdiff_t)first;
+}
+
+static RuntimeLayerElement* Runner_findLegacyTileElement(RuntimeLayerElement* elements,size_t count,
+                    RoomTile* tiles,uint32_t tileCount,uint32_t tileIndex,ptrdiff_t* block,size_t* searchWork) {
+    /* Sparse views keep the original cheap first lookup. Validate a block only
+     * after repeated searches have already cost at least one full list scan. */
+    if(*block==-2 && *searchWork>=count)*block=Runner_legacyTileElementBlock(elements,count,tiles,tileCount);
+    if(*block>=0) {
+        if(bsProfileEnabled)++bsProfile.assetTileFastLookups;
+        return &elements[(size_t)*block+tileIndex];
+    }
+    for(size_t k=0;k<count;++k) {
+        ++*searchWork;if(bsProfileEnabled)++bsProfile.assetElementSteps;
+        RuntimeLayerElement* candidate=&elements[k];
+        if(candidate->type==RuntimeLayerElementType_Tile && candidate->tileElement==&tiles[tileIndex])return candidate;
+    }
+    return NULL;
+}
+
 static void fireDrawSubtype(Runner* runner, Drawable* drawables, int32_t drawableCount, int32_t subtype) {
     int32_t slot = EventSlotMap_lookup(&runner->eventSlotMap, EVENT_DRAW, subtype);
     if (slot == -1) return;
+    DrawEventCache dispatch;DrawEventCache_init(&dispatch,slot);
 
     repeat(drawableCount, i) {
         Drawable* d = &drawables[i];
@@ -707,7 +777,7 @@ static void fireDrawSubtype(Runner* runner, Drawable* drawables, int32_t drawabl
             continue;
 
         int32_t ownerObjectIndex = -1;
-        int32_t codeId = ResolvedEventTable_lookup(&runner->eventTable, inst->objectIndex, slot, &ownerObjectIndex);
+        int32_t codeId = DrawEventCache_lookup(&dispatch,&runner->eventTable,inst->objectIndex,&ownerObjectIndex);
         if (0 > codeId) continue;
         Runner_executeResolvedEvent(runner, inst, EVENT_DRAW, subtype, codeId, ownerObjectIndex);
     }
@@ -720,6 +790,9 @@ static void fireDrawSubtype(Runner* runner, Drawable* drawables, int32_t drawabl
 #define GMS2_TILE_ROTATE_MASK 0x40000000 // bit 30 (90 CW)
 
 void Runner_drawTileLayer(Runner* runner, RoomLayerTilesData* data, float layerOffsetX, float layerOffsetY) {
+#ifdef ENABLE_GLES1
+    if(gfx==LEGACY_GL && GLLegacyGLES1_drawingSuppressed())return;
+#endif
     if (data == nullptr || data->tileData == nullptr) return;
     if (0 > data->backgroundIndex) return;
 
@@ -740,11 +813,51 @@ void Runner_drawTileLayer(Runner* runner, RoomLayerTilesData* data, float layerO
 
     static bool rotateWarned = false;
 
-    repeat(data->tilesY, ty) {
-        repeat(data->tilesX, tx) {
+    uint32_t firstX=0,firstY=0,endX=data->tilesX,endY=data->tilesY;
+#ifdef ENABLE_GLES1
+    TileCullRect view=Runner_tileCullView();
+    if (view.valid) {
+        TileCullRange xr=tileCullGridRange(view.left,view.right,layerOffsetX,tileW,data->tilesX);
+        TileCullRange yr=tileCullGridRange(view.top,view.bottom,layerOffsetY,tileH,data->tilesY);
+        firstX=xr.first; endX=xr.end; firstY=yr.first; endY=yr.end;
+    }
+    if (gfx==LEGACY_GL) GLLegacyGLES1_tileGeometryCacheBegin();
+    if (gfx==LEGACY_GL && view.valid && GLLegacyGLES1_preloadBegin()) {
+        for(uint32_t ty=firstY;ty<endY;++ty)for(uint32_t tx=firstX;tx<endX;++tx) {
+            uint32_t index=data->tileData[ty*data->tilesX+tx]&GMS2_TILE_INDEX_MASK;
+            if(!index) continue;
+            GLLegacyRenderer_preloadPart(runner->renderer,tpagIndex,
+                (int32_t)((index%columns)*(tileW+2*borderX)+borderX),
+                (int32_t)((index/columns)*(tileH+2*borderY)+borderY),(int32_t)tileW,(int32_t)tileH);
+        }
+        GLLegacyGLES1_preloadEnd();
+    }
+    /* Scope each grid separately: adjacent cells may share texture submissions,
+     * but overlapping layers and intervening instance draws retain their order.
+     * The rectangle gate falls back for unsupported/fractional coordinates. */
+    if (gfx==LEGACY_GL) GLLegacyGLES1_beginTileLayer();
+#endif
+    for (uint32_t ty=firstY;ty<endY;++ty) {
+        for(uint32_t section=firstX;section<endX;) {
+            uint32_t sectionEnd=section+(endX-section>16?16:endX-section);
+#ifdef ENABLE_GLES1
+            int staticRun=0;
+            if(gfx==LEGACY_GL) {
+                uint32_t layout[13]={section,ty,tileW,tileH,borderX,borderY,columns,data->tilesX,data->tilesY,
+                    (uint32_t)data->backgroundIndex,(uint32_t)tpagIndex,0,0};
+                memcpy(&layout[11],&layerOffsetX,sizeof(layerOffsetX));memcpy(&layout[12],&layerOffsetY,sizeof(layerOffsetY));
+                staticRun=GLLegacyRenderer_staticTileRunBegin(runner->renderer,tpagIndex,data->tileData+ty*data->tilesX+section,
+                    sectionEnd-section,layout,sizeof(layout),(float)(section*tileW)+layerOffsetX,(float)(ty*tileH)+layerOffsetY,
+                    (float)((sectionEnd-section)*tileW),(float)tileH);
+            }
+            if(staticRun==2){section=sectionEnd;continue;}
+#endif
+        for (uint32_t tx=section;tx<sectionEnd;++tx) {
+            if (bsProfileEnabled) ++bsProfile.tileGridVisited;
             uint32_t cell = data->tileData[ty * data->tilesX + tx];
             uint32_t tileIndex = cell & GMS2_TILE_INDEX_MASK;
             if (tileIndex == 0) continue; // 0 = empty
+            if (bsProfileEnabled) ++bsProfile.tileCandidates;
 
             uint32_t col = tileIndex % columns;
             uint32_t row = tileIndex / columns;
@@ -768,9 +881,23 @@ void Runner_drawTileLayer(Runner* runner, RoomLayerTilesData* data, float layerO
             float dstX = (float) (tx * tileW) + layerOffsetX + (mirror ? (float) tileW : 0.0f);
             float dstY = (float) (ty * tileH) + layerOffsetY + (flip ? (float) tileH : 0.0f);
 
+#ifdef ENABLE_GLES1
+            if (gfx==LEGACY_GL) GLLegacyGLES1_tileLayerRect(dstX, dstY, tileW, tileH, xscale, yscale);
+#endif
             runner->renderer->vtable->drawSpritePart(runner->renderer, tpagIndex, srcX, srcY, (int32_t) tileW, (int32_t) tileH, dstX, dstY, xscale, yscale, 0.0f, 0.0f, 0.0f, 0xFFFFFF, 1.0f);
         }
+#ifdef ENABLE_GLES1
+            if(staticRun==1)GLLegacyGLES1_staticRunEnd();
+#endif
+            section=sectionEnd;
+        }
     }
+#ifdef ENABLE_GLES1
+    if (gfx==LEGACY_GL) {
+        GLLegacyGLES1_endTileLayer();
+        GLLegacyGLES1_tileGeometryCacheEnd();
+    }
+#endif
 }
 
 // Returns true if "drawables" is already in compareDrawableDepth order. Used by the sort-dirty path to skip qsort when small depth perturbations didn't actually cross any neighbor.
@@ -874,14 +1001,24 @@ void Runner_draw(Runner* runner) {
         drawGMS1Backgrounds(runner, false);
 
     fireDrawSubtype(runner, runner->cachedDrawables, drawableCount, DRAW_BEGIN);
+    DrawEventCache normalDispatch;
+    DrawEventCache_init(&normalDispatch,EventSlotMap_lookup(&runner->eventSlotMap,EVENT_DRAW,DRAW_NORMAL));
 
     // Draw interleaved tiles and instances
     int32_t i = 0;
     DrawKey lastProcessedDrawKey;
+#ifdef ENABLE_GLES1
+    int32_t tileChunkEnd=0;
+    TileCullRect tileChunkView={0};
+    bool tileBatchRun = false;
+#endif
 
     while (true) {
         if (runner->drawableListSortDirty || runner->drawableListStructureDirty) {
             rebuildDrawableCacheIfDirty(runner);
+#ifdef ENABLE_GLES1
+            tileChunkEnd=0;
+#endif
 
             if (i != 0) {
                 // Something created things during draw events! Figure out the new cursor position...
@@ -924,10 +1061,67 @@ void Runner_draw(Runner* runner) {
 
         Drawable* d = &runner->cachedDrawables[i++];
         lastProcessedDrawKey = drawableKey(d);
+#ifdef ENABLE_GLES1
+        if (gfx == LEGACY_GL && runner->renderer != nullptr) {
+            if (d->type == DRAWABLE_TILE && !tileBatchRun) {
+                GLLegacyGLES1_beginTileLayer();
+                tileBatchRun = true;
+            } else if (d->type != DRAWABLE_TILE && tileBatchRun) {
+                GLLegacyGLES1_endTileLayer();
+                tileBatchRun = false;
+            }
+        }
+#endif
 
         if (d->type == DRAWABLE_TILE) {
             if (runner->renderer != nullptr) {
                 RoomTile* tile = &room->tiles[d->tileIndex];
+#ifdef ENABLE_GLES1
+                if (gfx==LEGACY_GL && i-1>=tileChunkEnd) {
+                    /* Spatial bounds over a small, consecutive same-depth run.
+                     * Recompute from live tiles: script mutations need no stale
+                     * cache invalidation, pointers, allocation or draw reordering. */
+                    tileChunkEnd=i;
+                    while (tileChunkEnd<drawableCount && tileChunkEnd-(i-1)<64 &&
+                           runner->cachedDrawables[tileChunkEnd].type==DRAWABLE_TILE &&
+                           runner->cachedDrawables[tileChunkEnd].depth==d->depth &&
+                           room->tiles[runner->cachedDrawables[tileChunkEnd].tileIndex].tileDepth==tile->tileDepth)
+                        ++tileChunkEnd;
+                    tileChunkView=Runner_tileCullView();
+                    ptrdiff_t chunkLayer=hmgeti(runner->tileLayerMap,tile->tileDepth);
+                    bool hidden=chunkLayer>=0 && !runner->tileLayerMap[chunkLayer].value.visible;
+                    bool outside=false;
+                    if (tileChunkView.valid && !hidden) {
+                        float ox=chunkLayer>=0?runner->tileLayerMap[chunkLayer].value.offsetX:0;
+                        float oy=chunkLayer>=0?runner->tileLayerMap[chunkLayer].value.offsetY:0;
+                        TileCullRect bounds=Runner_roomTileBounds(tile,ox,oy);
+                        for (int32_t k=i;k<tileChunkEnd;++k)
+                            bounds=tileCullUnion(bounds,Runner_roomTileBounds(&room->tiles[runner->cachedDrawables[k].tileIndex],ox,oy));
+                        outside=tileCullOutside(tileChunkView,bounds);
+                    }
+                    if (hidden || outside) {
+                        if (bsProfileEnabled) {
+                            bsProfile.tileCandidates+=(uint64_t)(tileChunkEnd-(i-1));
+                            bsProfile.tileCulled+=(uint64_t)(tileChunkEnd-(i-1));
+                            ++bsProfile.tileChunksCulled;
+                        }
+                        lastProcessedDrawKey=drawableKey(&runner->cachedDrawables[tileChunkEnd-1]);
+                        i=tileChunkEnd;
+                        continue;
+                    }
+                    if(tileChunkView.valid && GLLegacyGLES1_preloadBegin()) {
+                        float ox=chunkLayer>=0?runner->tileLayerMap[chunkLayer].value.offsetX:0;
+                        float oy=chunkLayer>=0?runner->tileLayerMap[chunkLayer].value.offsetY:0;
+                        for(int32_t k=i-1;k<tileChunkEnd;++k) {
+                            RoomTile* candidate=&room->tiles[runner->cachedDrawables[k].tileIndex];
+                            if(!tileCullOutside(tileChunkView,Runner_roomTileBounds(candidate,ox,oy)))
+                                GLLegacyRenderer_preloadTile(runner->renderer,candidate);
+                        }
+                        GLLegacyGLES1_preloadEnd();
+                    }
+                }
+#endif
+                if (bsProfileEnabled) ++bsProfile.tileCandidates;
                 // Skip tiles whose layer was hidden via tile_layer_hide(). Filtered here (not in the cache) so toggling layer visibility doesn't invalidate.
                 ptrdiff_t layerIdx = hmgeti(runner->tileLayerMap, tile->tileDepth);
                 if (layerIdx >= 0 && !runner->tileLayerMap[layerIdx].value.visible) continue;
@@ -936,6 +1130,12 @@ void Runner_draw(Runner* runner) {
                     offsetX = runner->tileLayerMap[layerIdx].value.offsetX;
                     offsetY = runner->tileLayerMap[layerIdx].value.offsetY;
                 }
+#ifdef ENABLE_GLES1
+                if (gfx==LEGACY_GL && tileCullOutside(tileChunkView,Runner_roomTileBounds(tile,offsetX,offsetY))) {
+                    if (bsProfileEnabled) ++bsProfile.tileCulled;
+                    continue;
+                }
+#endif
 
 #ifdef ENABLE_VM_TRACING
                 // Trace tile drawing if requested
@@ -963,17 +1163,30 @@ void Runner_draw(Runner* runner) {
                 }
 #endif
 
+#ifdef ENABLE_GLES1
+                if (gfx==LEGACY_GL) GLLegacyGLES1_tileGeometryCacheBegin();
+#endif
+#ifdef ENABLE_GLES1
+                if (gfx == LEGACY_GL) GLLegacyGLES1_tileLayerRect(tile->x + offsetX, tile->y + offsetY,
+                    tile->width, tile->height, tile->scaleX, tile->scaleY);
+#endif
                 Renderer_drawTile(runner->renderer, tile, offsetX, offsetY);
+#ifdef ENABLE_GLES1
+                if (gfx==LEGACY_GL) GLLegacyGLES1_tileGeometryCacheEnd();
+#endif
             }
         } else if (d->type == DRAWABLE_INSTANCE) {
             Instance* inst = d->instance;
             // Filter inactive/invisible instances at draw time so the cache doesn't need invalidation when those flags toggle.
             if (!inst->active || !inst->visible) continue;
             int32_t ownerObjectIndex = -1;
-            int32_t codeId = findEventCodeIdAndOwner(runner, inst->objectIndex, EVENT_DRAW, DRAW_NORMAL, &ownerObjectIndex);
+            int32_t codeId = DrawEventCache_lookup(&normalDispatch,&runner->eventTable,inst->objectIndex,&ownerObjectIndex);
+            if(bsProfileEnabled)++bsProfile.drawInstances;
             if (codeId >= 0) {
+                if(bsProfileEnabled)++bsProfile.drawScriptedInstances;
                 Runner_executeResolvedEvent(runner, inst, EVENT_DRAW, DRAW_NORMAL, codeId, ownerObjectIndex);
             } else if (runner->renderer != nullptr) {
+                if(bsProfileEnabled)++bsProfile.drawDefaultInstances;
                 Renderer_drawSelf(runner->renderer, inst);
             }
         } else if (d->type == DRAWABLE_LAYER) {
@@ -1017,19 +1230,17 @@ void Runner_draw(Runner* runner) {
             if (parsedLayer->type == RoomLayerType_Assets) {
                 RoomLayerAssetsData* data = parsedLayer->assetsData;
                 size_t tileElementCount = arrlenu(runtimeLayer->elements);
+                ptrdiff_t tileElementBlock=-2;
+                size_t tileElementSearchWork=0;
+#ifdef ENABLE_GLES1
+                TileCullRect assetTileView=Runner_tileCullView();
+#endif
+#ifdef ENABLE_GLES1
+                if (gfx == LEGACY_GL && runner->renderer != nullptr) GLLegacyGLES1_beginTileLayer();
+#endif
                 repeat(data->legacyTileCount, j) {
                     if (runner->renderer != nullptr) {
                         RoomTile* tile = &data->legacyTiles[j];
-                        // Find the matching RuntimeLayerElement so we can honor per-element visibility
-                        RuntimeLayerElement* tileEl = nullptr;
-                        repeat(tileElementCount, k) {
-                            RuntimeLayerElement* candidate = &runtimeLayer->elements[k];
-                            if (candidate->type == RuntimeLayerElementType_Tile && candidate->tileElement == tile) {
-                                tileEl = candidate;
-                                break;
-                            }
-                        }
-                        if (tileEl != nullptr && !tileEl->visible) continue;
                         // Check if this tile's layer is hidden via tile_layer_hide()
                         ptrdiff_t layerIdx = hmgeti(runner->tileLayerMap, tile->tileDepth);
                         if (layerIdx >= 0 && !runner->tileLayerMap[layerIdx].value.visible) continue;
@@ -1038,6 +1249,19 @@ void Runner_draw(Runner* runner) {
                             offsetX = runner->tileLayerMap[layerIdx].value.offsetX;
                             offsetY = runner->tileLayerMap[layerIdx].value.offsetY;
                         }
+                        if (bsProfileEnabled) ++bsProfile.tileCandidates;
+#ifdef ENABLE_GLES1
+                        if (tileCullOutside(assetTileView,Runner_roomTileBounds(tile,offsetX,offsetY))) {
+                            if (bsProfileEnabled) ++bsProfile.tileCulled;
+                            continue;
+                        }
+#endif
+                        // Resolve element state only for tiles that can reach the
+                        // view. Large asset layers otherwise do this linear search
+                        // for every offscreen tile as well.
+                        RuntimeLayerElement* tileEl=Runner_findLegacyTileElement(runtimeLayer->elements,tileElementCount,
+                            data->legacyTiles,data->legacyTileCount,(uint32_t)j,&tileElementBlock,&tileElementSearchWork);
+                        if (tileEl != nullptr && !tileEl->visible) continue;
 
 #ifdef ENABLE_VM_TRACING
                         // Trace tile drawing if requested
@@ -1067,9 +1291,23 @@ void Runner_draw(Runner* runner) {
 
                         RoomTile runtimeTile = *tile;
                         if (tileEl != nullptr) runtimeTile.alpha = tileEl->alpha;
+#ifdef ENABLE_GLES1
+                        if (gfx==LEGACY_GL) GLLegacyGLES1_tileGeometryCacheBegin();
+#endif
+#ifdef ENABLE_GLES1
+                        if (gfx == LEGACY_GL) GLLegacyGLES1_tileLayerRect(runtimeTile.x + offsetX, runtimeTile.y + offsetY,
+                            runtimeTile.width, runtimeTile.height, runtimeTile.scaleX, runtimeTile.scaleY);
+#endif
                         Renderer_drawTile(runner->renderer, &runtimeTile, offsetX, offsetY);
+#ifdef ENABLE_GLES1
+                        if (gfx==LEGACY_GL) GLLegacyGLES1_tileGeometryCacheEnd();
+#endif
                     }
                 }
+
+#ifdef ENABLE_GLES1
+                if (gfx == LEGACY_GL && runner->renderer != nullptr) GLLegacyGLES1_endTileLayer();
+#endif
 
                 // Sprite elements are rendered from the runtime element list (not the parsed data) so that layer_sprite_destroy can remove them at runtime.
                 size_t elementCount = arrlenu(runtimeLayer->elements);
@@ -1077,7 +1315,8 @@ void Runner_draw(Runner* runner) {
                 repeat(elementCount, j) {
                     if (runner->renderer == nullptr) break;
                     RuntimeLayerElement* el = &runtimeLayer->elements[j];
-                    if (el->type != RuntimeLayerElementType_Sprite || el->spriteElement == nullptr) continue;
+                    if (el->type != RuntimeLayerElementType_Sprite || el->spriteElement == nullptr || !el->visible) continue;
+                    if(bsProfileEnabled)++bsProfile.assetSpriteElements;
                     RuntimeSpriteElement* spr = el->spriteElement;
                     if (0 > spr->spriteIndex) continue;
                     Renderer_drawSpriteExt(
@@ -1112,6 +1351,9 @@ void Runner_draw(Runner* runner) {
         }
     }
 
+#ifdef ENABLE_GLES1
+    if (tileBatchRun) GLLegacyGLES1_endTileLayer();
+#endif
     fireDrawSubtype(runner, runner->cachedDrawables, drawableCount, DRAW_END);
 
     // Draw foreground backgrounds (in front of instances, behind GUI)
@@ -1484,6 +1726,9 @@ static void initRoom(Runner* runner, int32_t roomIndex) {
 
     runner->currentRoom = room;
     runner->currentRoomIndex = roomIndex;
+#ifdef ENABLE_GLES1
+    if(gfx==LEGACY_GL)GLLegacyGLES1_roomTextureHints(dataWin,roomIndex);
+#endif
     runner->viewsEnabled = (room->flags & 1) != 0;
     // Tile set, runtime layers, and instance list all change when entering a room.
     runner->drawableListStructureDirty = true;
@@ -1840,6 +2085,8 @@ static void initRoom(Runner* runner, int32_t roomIndex) {
 
 // Cleans up the runner state, used when freeing the Runner or when restarting the Runner
 static void cleanupState(Runner* runner) {
+    // Stop video callbacks/decoder storage before game_restart drops its VM and instances.
+    BSVideo_close(runner);
     // Drop VM-side RValue holders (globals, stack, call frames) BEFORE freeing any Instance memory. This way any RVALUE_STRUCT refs decrement against still-live struct memory; otherwise we'd free a struct here and then have VM_free's later VM_reset try to decRef a dangling pointer.
     if (runner->vmContext != nullptr) {
         VM_reset(runner->vmContext);
@@ -2508,10 +2755,18 @@ RuntimeLayer* Runner_findRuntimeLayerByName(Runner* runner, char* name) {
 }
 
 RuntimeLayer* Runner_findRuntimeLayerById(Runner* runner, int32_t id) {
+    /* Adapted from misdaze / Project Sunshine Native, Cinnamon bc3d284:
+     * reuse the index only after revalidating it against this runner's array.
+     * Resizes, room changes and a new runner cannot retain a stale pointer. */
+    static size_t lastIndex=0;
     size_t count = arrlenu(runner->runtimeLayers);
+    if(lastIndex<count && (int32_t)runner->runtimeLayers[lastIndex].id==id)
+        return &runner->runtimeLayers[lastIndex];
     repeat(count, i) {
-        if ((int32_t) runner->runtimeLayers[i].id == id)
+        if ((int32_t) runner->runtimeLayers[i].id == id) {
+            lastIndex=i;
             return &runner->runtimeLayers[i];
+        }
     }
     return nullptr;
 }
@@ -2623,6 +2878,7 @@ void Runner_cleanupDestroyedInstances(Runner* runner) {
 }
 
 void Runner_initFirstRoom(Runner* runner) {
+    VM_registerNativeScripts(runner->vmContext);
     DataWin* dataWin = runner->dataWin;
     require(dataWin->gen8.roomOrderCount > 0);
 
@@ -3157,6 +3413,19 @@ static int sortInstancesByObjectIndexThenInstanceIdAscending(const void* element
     return 0;
 }
 
+/* Cinnamon bc3d284 (misdaze / Project Sunshine Native) avoids sorting
+ * collision snapshots which already have the native runner's dispatch order.
+ * Keep the same comparator and qsort fallback when an inversion is found.
+ * https://github.com/Project-Sunshine-Native/cinnamon-runner/commit/bc3d2840f75b87cf8ef78a6697e316cc69796687 */
+static void sortCollisionSnapshot(Instance** instances,int32_t count) {
+    for(int32_t i=1;i<count;++i) {
+        if(sortInstancesByObjectIndexThenInstanceIdAscending(&instances[i-1],&instances[i])>0) {
+            qsort(instances,(size_t)count,sizeof(*instances),sortInstancesByObjectIndexThenInstanceIdAscending);
+            return;
+        }
+    }
+}
+
 static void dispatchCollisionEvents(Runner* runner) {
     DataWin* dataWin = runner->dataWin;
     // Iterate only the objects that have any collision event in their parent chain.
@@ -3196,7 +3465,7 @@ static void dispatchCollisionEvents(Runner* runner) {
                 int32_t snapEnd = (int32_t) arrlen(runner->instanceSnapshots);
 
                 // The YoYo Runner sorts it by the object index THEN by the instanceId
-                qsort(runner->instanceSnapshots + snapBase, snapEnd - snapBase, sizeof(Instance*), sortInstancesByObjectIndexThenInstanceIdAscending);
+                sortCollisionSnapshot(runner->instanceSnapshots + snapBase, snapEnd - snapBase);
 
                 for (int32_t snapIdx = snapBase; snapEnd > snapIdx; snapIdx++) {
                     Instance* other = runner->instanceSnapshots[snapIdx];
@@ -3600,13 +3869,16 @@ static void persistRoomState(Runner* runner, int32_t roomIndex) {
 void Runner_handlePendingRoomChange(Runner* runner) {
     // Handle game restart
     if (runner->pendingRoom == ROOM_RESTARTGAME) {
+        if(bsProfileEnabled)fprintf(stderr,"PERF transition: room=%d stage=restart-begin\n",runner->currentRoomIndex);
         // See you soon!
         // Free the currently-loaded non-eager room before reset so lazyLoadRooms stays steady-state.
         if (runner->dataWin->lazyLoadRooms && runner->currentRoom != nullptr && !runner->currentRoom->eagerlyLoaded) {
             DataWin_freeRoomPayload(runner->currentRoom);
         }
         Runner_reset(runner);
+        if(bsProfileEnabled)fprintf(stderr,"PERF transition: stage=restart-init\n");
         Runner_initFirstRoom(runner);
+        if(bsProfileEnabled)fprintf(stderr,"PERF transition: room=%d stage=restart-complete\n",runner->currentRoomIndex);
         return;
     }
 
@@ -3621,6 +3893,7 @@ void Runner_handlePendingRoomChange(Runner* runner) {
         runner->pendingRoom = -1;
 
         // Fire Room End for all instances
+        if(bsProfileEnabled)fprintf(stderr,"PERF transition: %d->%d stage=room-end\n",oldRoomIndex,newRoomIndex);
         Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_ROOM_END);
         require(runner->dataWin->room.count > (uint32_t) newRoomIndex);
         const char* newRoomName = runner->dataWin->room.rooms[newRoomIndex].name;
@@ -3628,6 +3901,7 @@ void Runner_handlePendingRoomChange(Runner* runner) {
         logInfo("Room changed: %s (room %d) -> %s (room %d)\n", oldRoomName, oldRoomIndex, newRoomName, newRoomIndex);
 
         // If the old room is persistent, save its instance and visual state
+        if(bsProfileEnabled)fprintf(stderr,"PERF transition: %d->%d stage=unload\n",oldRoomIndex,newRoomIndex);
         if (oldRoom->persistent) {
             persistRoomState(runner, oldRoomIndex);
         }
@@ -3638,13 +3912,16 @@ void Runner_handlePendingRoomChange(Runner* runner) {
         }
 
         // Load new room
+        if(bsProfileEnabled)fprintf(stderr,"PERF transition: %d->%d stage=init\n",oldRoomIndex,newRoomIndex);
         initRoom(runner, newRoomIndex);
 
         // Fire Room Start for all instances
+        if(bsProfileEnabled)fprintf(stderr,"PERF transition: %d->%d stage=room-start\n",oldRoomIndex,newRoomIndex);
         Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_ROOM_START);
 
         Runner_cleanupDestroyedInstances(runner);
         Runner_sweepDeadStructs(runner);
+        if(bsProfileEnabled)fprintf(stderr,"PERF transition: %d->%d stage=complete\n",oldRoomIndex,newRoomIndex);
     }
 }
 
@@ -3754,6 +4031,7 @@ static void tickTimelines(Runner* runner) {
 }
 
 void Runner_step(Runner* runner) {
+    if(runner->video)BSVideo_update(runner);
     // The snapshot arena is stack-like and every push must be matched with a pop within the same frame. Assert that invariant at the top of each step: a non-zero length here means some site below pushed without popping, and we want a loud failure with the offending length so we can find it instead of silently leaking until the next frame.
     requireMessageFormatted(__FILE__, __LINE__, arrlen(runner->instanceSnapshots) == 0, "instanceSnapshots arena was not fully popped at end of previous frame (length=%td)", arrlen(runner->instanceSnapshots));
 
@@ -4135,9 +4413,10 @@ bool Runner_surfaceSetTarget(Runner* runner, int32_t surfaceID) {
     int32_t slot = findFreeStackSlot(runner);
     if (slot == -1) return false;
 
-    runner->surfaceStack[slot] = surfaceID;
     runner->renderer->vtable->flush(runner->renderer);
-    return runner->renderer->vtable->setRenderTarget(runner->renderer, surfaceID, false);
+    if(!runner->renderer->vtable->setRenderTarget(runner->renderer, surfaceID, false))return false;
+    runner->surfaceStack[slot] = surfaceID;
+    return true;
 }
 
 bool Runner_surfaceResetTarget(Runner* runner) {

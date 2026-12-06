@@ -425,6 +425,7 @@ typedef struct {
     // ASCII fast-path lookup: glyphLUT[ch] for ch < 128, populated by Font_buildGlyphLUT after glyphs[] is filled.
     // Lets TextUtils_findGlyph skip the linear scan over glyphs[] for the (overwhelmingly common) ASCII case.
     FontGlyph* glyphLUT[128];
+    bool glyphsSorted; // Enables lower-bound lookup for non-ASCII glyphs.
     // Sprite font fields (only valid when isSpriteFont is true)
     bool isSpriteFont;
     int32_t spriteIndex; // source sprite index (-1 for regular fonts)
@@ -435,8 +436,10 @@ typedef struct {
 // Builds the ASCII fast-path lookup table from font->glyphs. Call after glyphs[] is fully populated.
 static inline void Font_buildGlyphLUT(Font* font) {
     memset(font->glyphLUT, 0, sizeof(font->glyphLUT));
+    font->glyphsSorted = true;
     repeat(font->glyphCount, i) {
         FontGlyph* g = &font->glyphs[i];
+        if (i > 0 && font->glyphs[i-1].character > g->character) font->glyphsSorted = false;
         if (128 > g->character && font->glyphLUT[g->character] == nullptr) {
             font->glyphLUT[g->character] = g;
         }

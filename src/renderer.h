@@ -75,6 +75,19 @@ typedef struct {
     int32_t dstAlpha;
 } BlendFactors;
 
+/* Positioned BMP glyphs used by native dialogue writers. Coordinates are
+ * world positions, prior to font scale/ascender/sprite-origin adjustment. */
+typedef struct {
+    uint16_t character;
+    float x, y;
+    uint32_t color;
+} RendererGlyph;
+
+typedef struct {
+    uint32_t ink;
+    bool tinted;
+} RendererGlyphOutline;
+
 typedef struct {
     void (*init)(Renderer* renderer, DataWin* dataWin);
     void (*destroy)(Renderer* renderer);
@@ -100,6 +113,18 @@ typedef struct {
     void (*drawLineColor)(Renderer* renderer, float x1, float y1, float x2, float y2, float width, uint32_t color1, uint32_t color2, float alpha);
     void (*drawText)(Renderer* renderer, const char* text, float x, float y, float xscale, float yscale, float angleDeg, float lineSeparation);
     void (*drawTextColor)(Renderer* renderer, const char* text, float x, float y, float xscale, float yscale, float angleDeg, int32_t c1, int32_t c2, int32_t c3, int32_t c4, float alpha, float lineSeparation);
+    /* Optional positioned-glyph paths. Return false without state changes or
+     * drawing to request the caller's full drawText fallback. Implementations
+     * preserve the equivalent per-glyph callback order and final draw state.
+     * Glow has nine entries per character; outlines have shadow/front pairs. */
+    bool (*drawGlyphRun)(Renderer* renderer, const RendererGlyph* glyphs, int32_t count, float xscale, float yscale);
+    bool (*drawGlyphGlowRun)(Renderer* renderer, const RendererGlyph* glyphs, int32_t count, const float alpha[3]);
+    bool (*drawGlyphOutlinedRun)(Renderer* renderer, const RendererGlyph* glyphs, const RendererGlyphOutline* outlines, int32_t count);
+    /* Optional native scene fast paths. */
+    bool (*getNativeCullRect)(Renderer* renderer, float rect[4]);
+    bool (*getSpriteOpaqueRows)(Renderer* renderer, int32_t tpag, float* top, float* bottom);
+    bool (*drawSpriteSparsePart)(Renderer* renderer, int32_t tpag, float width, float height, float x, float y, uint32_t color, float alpha, const float* view);
+    bool (*drawSpriteShadowPart)(Renderer* renderer, int32_t tpag, float width, float height, float x, float y, uint32_t color, float alpha, bool shadowFollows);
     void (*flush)(Renderer* renderer);
     void (*clearScreen)(Renderer* renderer, uint32_t color, float alpha);
     int32_t (*createSpriteFromSurface)(Renderer* renderer, int32_t surfaceID, int32_t x, int32_t y, int32_t w, int32_t h, bool removeback, bool smooth, int32_t xorig, int32_t yorig);
@@ -141,6 +166,11 @@ typedef struct {
     void (*surfaceFree)(Renderer* renderer, int32_t surfaceID);
     void (*surfaceCopy)(Renderer* renderer, int32_t destSurfaceID, int32_t destX, int32_t destY, int32_t srcSurfaceID, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, bool part);
     bool (*surfaceGetPixels)(Renderer* renderer, int32_t surfaceID, uint8_t* outRGBA);
+    // Optional streaming video upload. Reports physical backing content size;
+    // surface API dimensions remain logical. Pixels arrive top-down as RGBA.
+    int32_t (*createVideoSurface)(Renderer* renderer, int logicalWidth, int logicalHeight, int maxWidth, int maxHeight);
+    bool (*surfaceUploadSize)(Renderer* renderer, int32_t surfaceID, int* width, int* height);
+    bool (*surfaceUploadRGBA)(Renderer* renderer, int32_t surfaceID, const uint8_t* rgba, int width, int height);
     // Optional: tile a source sub-rect (in tpag source-page space) across a dest rect, for nine-slice Repeat/BlankRepeat at angle 0.
     // srcX/srcY are post tpag->targetX/Y. nullptr = per-tile drawSpritePart fallback (also used for Mirror and non-zero angle).
     void (*drawTiledPart)(Renderer* renderer, int32_t tpagIndex, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, float dstX, float dstY, float dstW, float dstH, uint32_t color, float alpha);
@@ -200,8 +230,11 @@ static inline int32_t Renderer_resolveTPAGIndex(DataWin* dataWin, int32_t sprite
     if (sprite->textureCount == 0) return -1;
 
     // Wrap subimage index
-    int32_t frameIndex = subimg % (int32_t) sprite->textureCount;
-    if (0 > frameIndex) frameIndex += (int32_t) sprite->textureCount;
+    int32_t frameIndex = subimg;
+    if(subimg<0 || (uint32_t)subimg>=sprite->textureCount || sprite->textureCount>INT32_MAX) {
+        frameIndex = subimg % (int32_t) sprite->textureCount;
+        if (0 > frameIndex) frameIndex += (int32_t) sprite->textureCount;
+    }
 
     return sprite->tpagIndices[frameIndex];
 }

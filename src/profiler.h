@@ -35,6 +35,17 @@ typedef struct Profiler {
     uint64_t instructionCount;
 } Profiler;
 
+#ifdef BS_PROFILE_COMPILED_OUT
+/* Profiling commands are provided by the diagnostic companion executable. */
+static inline Profiler* Profiler_create(void) {return nullptr;}
+static inline void Profiler_destroy(Profiler* p) {(void)p;}
+static inline void Profiler_setEnabled(Profiler** slot,bool enabled) {(void)enabled;*slot=nullptr;}
+static inline void Profiler_enter(Profiler* p,const char* name) {(void)p;(void)name;}
+static inline void Profiler_exit(Profiler* p) {(void)p;}
+static inline char* Profiler_createReport(const Profiler* p,int topN,int frames) {(void)p;(void)topN;(void)frames;return nullptr;}
+static inline void Profiler_reset(Profiler* p) {(void)p;}
+static inline void Profiler_tickInstruction(Profiler* p) {(void)p;}
+#else
 // Allocates and initializes a Profiler. Caller owns the returned pointer.
 Profiler* Profiler_create(void);
 
@@ -56,5 +67,8 @@ void Profiler_reset(Profiler* p);
 static inline void Profiler_tickInstruction(Profiler* p) {
     if (p != nullptr) p->instructionCount++;
 }
+
+
+#endif
 
 #endif /* _BS_PROFILER_H_ */

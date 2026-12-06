@@ -108,11 +108,15 @@ typedef struct {
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)
+    int32_t renderWidth, renderHeight; // 0 = use the game's internal resolution
     float widescreenAspect; // "widescreen hack" target aspect ratio (width/height), 0 = disabled
     char** gameArgs; // stb_ds array of owned strings, gameArgs[0] = runner executable path
     bool lazyRooms;
     StringBooleanEntry* eagerRooms; // stb_ds string-keyed set of room names
     bool lazyTextures;
+    bool texture16bpp; // Pack decoded TXTR pages to RGBA4444 before GLES upload.
+    bool texture8bpp; // OES palette8 TXTR uploads; RGBA4444 fallback.
+    bool textureTiles; // Full-resolution, storage-backed GLES1 tile cache.
     bool lazyAudio;
     DataWinLoadType loadType;
     int profilerFramesBetween; // 0 = disabled

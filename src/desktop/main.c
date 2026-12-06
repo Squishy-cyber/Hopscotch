@@ -54,14 +54,45 @@ int main(int argc, char* argv[]) {
             } else {
                 fprintf(stderr, "Warning: unrecognized --renderer value '%s', using compile-time default\n", val);
             }
-        } else if (strncmp(argv[i], "--window-size=", 14) == 0) {
+        } else if (strncmp(argv[i], "--window-size=", 14) == 0 || strcmp(argv[i], "--window-size") == 0) {
+            const char* value = argv[i] + 14;
+            if (strcmp(argv[i], "--window-size") == 0 && i + 1 < argc) value = argv[++i];
             int w = 0, h = 0;
-            if (sscanf(argv[i] + 14, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+            if (sscanf(value, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
                 args.windowWidth = w;
                 args.windowHeight = h;
             } else {
-                fprintf(stderr, "Warning: couldn't parse --window-size value '%s' (expected WxH, e.g. 320x240), using auto\n", argv[i] + 14);
+                fprintf(stderr, "Warning: couldn't parse --window-size value '%s' (expected WxH, e.g. 320x240), using auto\n", value);
             }
+        } else if (strncmp(argv[i], "--render-size=", 14) == 0 || strcmp(argv[i], "--render-size") == 0) {
+            const char* value = argv[i] + 14;
+            if (strcmp(argv[i], "--render-size") == 0 && i + 1 < argc) value = argv[++i];
+            int w = 0, h = 0;
+            if (sscanf(value, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+                args.renderWidth = w;
+                args.renderHeight = h;
+            } else {
+                fprintf(stderr, "Warning: couldn't parse --render-size value '%s' (expected WxH, e.g. 320x240)\n", value);
+            }
+        } else if (strcmp(argv[i], "--texture-tiles") == 0) {
+            args.textureTiles = true;
+        } else if (strcmp(argv[i], "--no-texture-tiles") == 0) {
+            args.textureTiles = false;
+        } else if (strncmp(argv[i], "--texture-format=", 17) == 0 || strcmp(argv[i], "--texture-format") == 0) {
+            const char* value = argv[i] + 17;
+            if (strcmp(argv[i], "--texture-format") == 0 && i + 1 < argc) value = argv[++i];
+            if (strcmp(value, "8bpp") == 0) { args.texture8bpp = true; args.texture16bpp = true; }
+            else if (strcmp(value, "16bpp") == 0) { args.texture8bpp = false; args.texture16bpp = true; }
+            else if (strcmp(value, "32bpp") == 0) { args.texture8bpp = false; args.texture16bpp = false; }
+            else fprintf(stderr, "Warning: unknown --texture-format '%s' (expected 8bpp, 16bpp or 32bpp)\n", value);
+        } else if (strncmp(argv[i], "--load-type=", 12) == 0) {
+            const char* value = argv[i] + 12;
+            if (strcmp(value, "load-per-chunk") == 0) args.loadType = DATAWINLOADTYPE_LOAD_PER_CHUNK;
+            else if (strcmp(value, "map-file") == 0) args.loadType = DATAWINLOADTYPE_MAP_FILE;
+            else if (strcmp(value, "load-in-memory-ahead-of-time") == 0) args.loadType = DATAWINLOADTYPE_LOAD_IN_MEMORY_AHEAD_OF_TIME;
+            else fprintf(stderr, "Warning: unknown --load-type value '%s'\n", value);
+        } else if (strcmp(argv[i], "--lazy-textures") == 0) {
+            args.lazyTextures = true;
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "Warning: unrecognized flag '%s', ignoring\n", argv[i]);
         } else {

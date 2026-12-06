@@ -15,6 +15,16 @@
 #include <glad/glad.h>
 #endif
 
+#ifdef ENABLE_GLES1
+void GLCommon_bindFramebuffer(GLenum target, GLuint framebuffer);
+GLuint GLCommon_getFramebufferBinding(void);
+/* Cold allocation only: failure must not leave a fresh FBO name advertised
+ * while the driver still has the previous render target bound. */
+bool GLCommon_bindFramebufferChecked(GLenum target,GLuint framebuffer,GLenum* error);
+#else
+#define GLCommon_bindFramebuffer glBindFramebuffer
+#endif
+
 // ===[ Letterbox blit ]===
 
 // Computes the letterboxed destination rect for a gameW x gameH frame inside a windowW x windowH window.
@@ -22,9 +32,15 @@
 void GLCommon_computeLetterbox(int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH, int32_t* outStartX, int32_t* outStartY, int32_t* outEndX, int32_t* outEndY);
 
 // Blits the given FBO (typically the application_surface) into hostFbo with letterboxing (hostFbo 0 == the window).
-void GLCommon_beginLetterboxBlit(GLuint fbo, GLuint hostFbo);
+void GLCommon_beginLetterboxBlit(GLuint fbo, GLuint sourceTexture, GLuint hostFbo);
 void GLCommon_endLetterboxBlit(int32_t fboWidth, int32_t fboHeight, int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH, GLuint hostFbo);
 
+#ifdef ENABLE_GLES1
+bool GLCommon_gles1CopyTexture(GLuint texture,int tw,int th,GLuint dst,int dw,int dh,int sx,int sy,int w,int h,int dx,int dy);
+bool GLCommon_gles1CopyTextureScaled(GLuint texture,int tw,int th,GLuint dst,int dw,int dh,float sx,float sy,float sw,float sh,int w,int h,int dx,int dy);
+GLuint GLCommon_gles1CaptureScaled(GLuint source,int sw,int sh,float x,float y,float sourceW,float sourceH,int w,int h,int* outW,int* outH);
+GLuint GLCommon_gles1Capture(GLuint source,int sw,int sh,int x,int y,int w,int h,int* outW,int* outH);
+#endif
 // ===[ Surface arrays ]===
 
 // Texture handle flag distinguishing a surface texture (surface_get_texture) from a sprite (tpag+1) handle.
@@ -39,7 +55,7 @@ uint32_t GLCommon_findOrAllocateSurfaceSlot(GLuint** surfaces, GLuint** surfaceT
 // If part == false, ignores src{X,Y,W,H} and copies the whole source to a matching-size box at (dstX, dstY) on the destination.
 // If part == true, copies a src{W,H}-sized region starting at (srcX, srcY) on the source (top-down GML coords) to (dstX, dstY) on the destination.
 // Silently returns if either id is invalid.
-void GLCommon_surfaceBlit(GLuint* surfaces, int32_t* surfaceWidth, int32_t* surfaceHeight, uint32_t count, int32_t dstId, int32_t dstX, int32_t dstY, int32_t srcId, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, bool part);
+void GLCommon_surfaceBlit(GLuint* surfaces, GLuint* surfaceTextures, int32_t* surfaceWidth, int32_t* surfaceHeight, uint32_t count, int32_t dstId, int32_t dstX, int32_t dstY, int32_t srcId, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, bool part);
 
 // Reads a surface's pixels into a top-down RGBA8 buffer of size width*height*4.
 // Returns false on invalid surfaceId.

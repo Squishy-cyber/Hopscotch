@@ -5,6 +5,7 @@
 #include "audio_system.h"
 
 #include "miniaudio.h"
+#include "ma_embedded_vfs.h"
 
 #define MAX_SOUND_INSTANCES 128
 #define SOUND_INSTANCE_ID_BASE 100000
@@ -38,6 +39,12 @@ typedef struct {
 typedef struct {
     AudioSystem base;
     ma_engine engine;
+    bool engineInitialized;
+#if defined(BS_AUDIO_TREMOR)
+    ma_resource_manager resourceManager;
+    bool resourceManagerInitialized;
+#endif
+    BSEmbeddedVFS embeddedVFS;
     ma_device device;
     SoundInstance instances[MAX_SOUND_INSTANCES];
     int32_t nextInstanceCounter;
@@ -45,6 +52,7 @@ typedef struct {
     AudioStreamEntry streams[MAX_AUDIO_STREAMS];
     ma_sound_group listenerGroups[MAX_LISTENERS];
     float listenerGains[MAX_LISTENERS];
+    float masterGain;
 } MaAudioSystem;
 
 MaAudioSystem* MaAudioSystem_create(DataWin* dataWin);

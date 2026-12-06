@@ -30,6 +30,7 @@
 
 #include "runner_keyboard.h"
 #include "runner.h"
+#include "video_player.h"
 #include "input_recording.h"
 #include "debug_overlay.h"
 #if (defined(ENABLE_LEGACY_GL) || defined(ENABLE_MODERN_GL) || ((defined(USE_GLFW3) || defined(USE_GLFW2)) && defined(ENABLE_SW_RENDERER))) && \
@@ -41,6 +42,9 @@
 #include "gl_renderer.h"
 #ifdef ENABLE_LEGACY_GL
 #include "gl_legacy_renderer.h"
+#ifdef ENABLE_GLES1
+#include "gl_legacy_gles1.h"
+#endif
 #endif
 #include "gl_common.h"
 #endif
@@ -60,6 +64,10 @@
 #include "utils.h"
 #include "profiler.h"
 #include "gettime.h"
+#include "performance.h"
+#ifdef ENABLE_GLES1
+#include "adaptive_frame_pacer.h"
+#endif
 
 #ifdef PLATFORM_VITA
 #include "vita_textures.h"
@@ -142,15 +150,9 @@ static bool platformInitGlad(void) {
         return 0;
 
     logInfo("OpenGL Version: %s\n", (const char*)glGetString(GL_VERSION));
-    GLVer ver = GLCommon_getGLVersion();
-
-    if (ver.isGLES) {
-        if (!gladLoadGLES2Loader(platformGetProcAddress))
-            return false;
-    } else {
-        if (!gladLoadGLLoader(platformGetProcAddress))
-            return false;
-    }
+    // The GL loader recognizes OpenGL ES-CM 1.1 and loads the compatible entry points.
+    if (!gladLoadGLLoader(platformGetProcAddress))
+        return false;
     return true;
 }
 #endif
@@ -406,15 +408,24 @@ void saveInputRecording() {
 
 #if !defined(_WIN32) && !defined(PLATFORM_VITA)
 #define USE_CRASH_SIGNAL_HANDLER
-typedef struct { int key; struct sigaction value; } PreviousSignalActionEntry;
-static PreviousSignalActionEntry* previousSignalActions = nullptr;
-
-static void onCrashSignal(int sig) {
-    saveInputRecording();
-    // Restore the previous handler (ASAN) and re-raise so it can report the fault
-    ssize_t idx = hmgeti(previousSignalActions, sig);
-    sigaction(sig, &previousSignalActions[idx].value, nullptr);
-    raise(sig);
+#include "crash_diagnostics.h"
+static const int detailedCrashSignals[]={SIGABRT,SIGSEGV,SIGBUS,SIGFPE,SIGILL};
+static struct sigaction previousCrashActions[5];
+static void onCrashSignalInfo(int sig,siginfo_t* info,void* context) {
+    bsCrashReport(sig,info,context);
+    for(unsigned i=0;i<5;++i)if(detailedCrashSignals[i]==sig){sigaction(sig,&previousCrashActions[i],NULL);raise(sig);return;}
+    signal(sig,SIG_DFL);raise(sig);
+}
+static void installDetailedCrashHandlers(void) {
+    bsCrashPrepareStack();
+    struct sigaction action={0};action.sa_sigaction=onCrashSignalInfo;
+    sigemptyset(&action.sa_mask);action.sa_flags=SA_SIGINFO|SA_ONSTACK;
+    for(unsigned i=0;i<5;++i) {
+        struct sigaction current;
+        if(sigaction(detailedCrashSignals[i],NULL,&current)==0 &&
+           !((current.sa_flags&SA_SIGINFO) && current.sa_sigaction==onCrashSignalInfo))
+            (void)sigaction(detailedCrashSignals[i],&action,&previousCrashActions[i]);
+    }
 }
 #endif
 
@@ -457,6 +468,7 @@ static void PreProcessedStuff_free(void) {
 
 // ===[ MAIN ]===
 int loop(CommandLineArgs args, const char *argv0) {
+    BSProfile_init();
 #ifdef _WIN32
     timeBeginPeriod(1);
 #endif
@@ -526,7 +538,9 @@ int loop(CommandLineArgs args, const char *argv0) {
 #endif
 #if defined(USE_MINIAUDIO) || defined(USE_OPENAL)
         if (!args.headless)
-            options.parseAudo = false;
+            // Keep AUDO metadata available to the audio backend. The data
+            // bytes themselves remain on-demand when lazyAudio is enabled.
+            options.parseAudo = true;
 #endif
         options.skipLoadingPreciseMasksForNonPreciseSprites = true;
         options.loadType = args.loadType;
@@ -847,6 +861,17 @@ int loop(CommandLineArgs args, const char *argv0) {
 #ifdef ENABLE_LEGACY_GL
         if (gfx == LEGACY_GL) {
             renderer = GLLegacyRenderer_create();
+            if (renderer != nullptr) {
+                ((GLLegacyRenderer*)renderer)->texture16bpp = args.texture16bpp || args.texture8bpp;
+                ((GLLegacyRenderer*)renderer)->texture8bpp = args.texture8bpp;
+                ((GLLegacyRenderer*)renderer)->textureTiles = args.textureTiles;
+#ifdef ENABLE_GLES1
+                ((GLLegacyRenderer*)renderer)->fixedRenderRequested = args.renderWidth>0 && args.renderHeight>0;
+#endif
+                ((GLLegacyRenderer*)renderer)->textureCacheSourcePath = args.dataWinPath;
+                logInfo("GLES1 TXTR format requested: %s\n", args.texture8bpp ? "PALETTE8_RGBA8_OES (8bpp)" :
+                        (args.texture16bpp ? "RGBA4444 (16bpp)" : "RGBA8888 (32bpp)"));
+            }
             static GLuint hostfb = 0;
             hostFramebuffer = &hostfb;
         }
@@ -881,6 +906,13 @@ int loop(CommandLineArgs args, const char *argv0) {
 
         // Initialize the runner
         Runner* runner = Runner_create(dataWin, vm, renderer, (FileSystem*) overlayFs, audioSystem, args.seed);
+
+        if(args.renderWidth>0 && args.renderHeight>0) {
+            runner->fixedRenderWidth=args.renderWidth;
+            runner->fixedRenderHeight=args.renderHeight;
+            runner->applicationWidth=args.renderWidth;
+            runner->applicationHeight=args.renderHeight;
+        }
 
         if (!args.lazyTextures) {
             repeat(runner->dataWin->txtr.count, i) {
@@ -933,26 +965,20 @@ int loop(CommandLineArgs args, const char *argv0) {
         runner->vmContext->traceEventInherited = args.traceEventInherited;
 
 #ifdef USE_CRASH_SIGNAL_HANDLER
-        struct sigaction sa = {0};
-        sa.sa_handler = onCrashSignal;
-        sigemptyset(&sa.sa_mask);
-        struct sigaction prev;
-        sigaction(SIGABRT, &sa, &prev);
-        PreviousSignalActionEntry p;
-        p.key = SIGABRT;
-        p.value = prev;
-        hmputs(previousSignalActions, p);
-        sigaction(SIGSEGV, &sa, &prev);
-        PreviousSignalActionEntry p2;
-        p.key = SIGSEGV;
-        p.value = prev;
-        hmputs(previousSignalActions, p2);
+        installDetailedCrashHandlers();
 #endif
 
         // Initialize the first room and fire Game Start / Room Start events
         Runner_initFirstRoom(runner);
+        BSProfile_reset();
 
         // Main loop
+#ifdef ENABLE_GLES1
+        BSAdaptivePacer adaptivePacer={0};
+        const char* adaptiveOption=getenv("BUTTERSCOTCH_GLES_ADAPTIVE_FRAMESKIP");
+        bool adaptiveEnabled=gfx==LEGACY_GL && adaptiveOption && *adaptiveOption && strcmp(adaptiveOption,"0");
+
+#endif
         bool debugPaused = false;
         bool debugShowCollisionMasks = false;
         bool freeCamActive = false;
@@ -972,6 +998,15 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
 
             uint64_t frameStartNow = nowNanos();
+            BSStall_beginFrame(runner->frameCount,runner->currentRoomIndex);
+#ifdef ENABLE_GLES1
+            if(adaptiveEnabled)GLLegacyGLES1_frameTick(runner->currentRoomIndex);
+            bool adaptiveSkipped=false,adaptivePaced=false;
+            uint64_t adaptiveLogicElapsed=0;
+#endif
+#ifdef USE_CRASH_SIGNAL_HANDLER
+            bsCrashRoom=runner->currentRoomIndex;bsCrashFrame=runner->frameCount;bsCrashPhase=BS_CRASH_INPUT;
+#endif
             runner->deltaTime = (int64_t)(frameStartNow - lastFrameStartTime) / 1000.0;
             lastFrameStartTime = frameStartNow;
 
@@ -981,6 +1016,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             RunnerMouse_beginFrame(runner->mouse);
             if (platformHandleEvents()) {
                 shouldWindowClose = true;
+                BSStall_endFrame(false);
                 continue;
             }
 
@@ -1120,7 +1156,15 @@ int loop(CommandLineArgs args, const char *argv0) {
                 }
 
                 // Run one game step (Begin Step, Keyboard, Alarms, Step, End Step, room transitions)
+                BSStall_phase(BS_STALL_LOGIC);
+                uint64_t profileStepStart = BSProfile_start();
+#ifdef USE_CRASH_SIGNAL_HANDLER
+                bsCrashPhase=BS_CRASH_LOGIC;
+#endif
                 Runner_step(runner);
+                BSProfile_end(BS_PERF_STEP, profileStepStart);
+                BSStall_phase(BS_STALL_OTHER);
+                if (bsProfileEnabled) ++bsProfile.steps;
 
                 if (freeCamActive) {
                     memcpy(runner->keyboard->keyDown, currentKeyDown, sizeof(runner->keyboard->keyDown));
@@ -1141,7 +1185,14 @@ int loop(CommandLineArgs args, const char *argv0) {
                 float dt = (float) (runner->deltaTime / 1000000.0);
                 if (0.0f > dt) dt = 0.0f;
                 if (dt > 0.1f) dt = 0.1f; // cap delta to avoid huge fades on lag spikes
+                BSStall_phase(BS_STALL_AUDIO);
+                uint64_t profileAudioStart = BSProfile_start();
+#ifdef USE_CRASH_SIGNAL_HANDLER
+                bsCrashPhase=BS_CRASH_AUDIO;
+#endif
                 runner->audioSystem->vtable->update(runner->audioSystem, dt);
+                BSProfile_end(BS_PERF_AUDIO, profileAudioStart);
+                BSStall_phase(BS_STALL_OTHER);
 
                 // Dump full runner state if this frame was requested
                 if (hmget(args.dumpFrames, runner->frameCount)) {
@@ -1169,15 +1220,46 @@ int loop(CommandLineArgs args, const char *argv0) {
                     free(json);
                 }
 
+#ifdef ENABLE_GLES1
+                if(adaptiveEnabled) {
+                    double speed=(args.fastForwardSpeed>0.0 && fastForwardActive)?args.fastForwardSpeed:args.speedMultiplier;
+                    double hz=runner->currentRoom->speed*speed;
+                    uint64_t period=hz>0 && hz<1000000?(uint64_t)(1e9/hz):0;
+                    bool allowed=!args.headless && !runner->debugMode && !args.traceFrames && runner->pendingRoom==-1 &&
+                        GLLegacyRenderer_frameSkipSafe(renderer);
+#ifdef ENABLE_SCREENSHOTS
+                    // stb_ds lookup can allocate an empty default map. Guard
+                    // actual capture requests, never the map pointer itself.
+                    bool captureRequested=(hmlen(args.screenshotFrames)>0 && hmget(args.screenshotFrames,runner->frameCount)) ||
+                        (hmlen(args.screenshotSurfacesFrames)>0 && hmget(args.screenshotSurfacesFrames,runner->frameCount));
+                    allowed=allowed && !captureRequested &&
+                        !RunnerKeyboard_checkPressed(runner->keyboard,VK_F5) && !RunnerKeyboard_checkPressed(runner->keyboard,VK_F6);
+#endif
+                    uint64_t now=nowNanos();adaptiveLogicElapsed=now-frameStartNow;
+                    adaptiveSkipped=BSAdaptivePacer_begin(&adaptivePacer,frameStartNow,period,runner->currentRoomIndex,allowed);
+                    adaptivePaced=allowed && period>0;
+                    GLLegacyGLES1_frameSkip(adaptiveSkipped);
+                    if(bsProfileEnabled){bsProfile.adaptiveEnabled=true;bsProfile.adaptiveActive=adaptivePacer.active;
+                        bsProfile.adaptiveGuarded=!allowed;bsProfile.adaptivePeriod=period;}
+                }
+#endif
+
                 // Clear the default framebuffer (window background) to black
+                BSStall_phase(BS_STALL_SETUP);
+                uint64_t profileRenderStart = BSProfile_start();
+#ifdef USE_CRASH_SIGNAL_HANDLER
+                bsCrashPhase=BS_CRASH_RENDER;
+#endif
 #ifdef ENABLE_SW_RENDERER
                 if (gfx == SOFTWARE)
                     SWRenderer_clearFrameBuffer(renderer, 0);
 #endif
 #if defined(ENABLE_LEGACY_GL) || defined(ENABLE_MODERN_GL)
                 if (gfx == LEGACY_GL || gfx == MODERN_GL) {
+#ifndef ENABLE_GLES1
                     glBindFramebuffer(GL_FRAMEBUFFER, *hostFramebuffer);
                     glClear(GL_COLOR_BUFFER_BIT);
+#endif
                 }
 #endif
 
@@ -1197,8 +1279,39 @@ int loop(CommandLineArgs args, const char *argv0) {
                     runner->usingAppSurface = true;
                 }
 
+                if (args.renderWidth > 0 && args.renderHeight > 0) {
+                    // Fixed internal resolution override for constrained devices.
+                    // Apply every frame so game-side application-surface changes cannot grow the render target.
+                    runner->applicationWidth = args.renderWidth;
+                    runner->applicationHeight = args.renderHeight;
+                    runner->usingAppSurface = true;
+                }
                 int32_t gameW = runner->applicationWidth;
                 int32_t gameH = runner->applicationHeight;
+
+#ifdef ENABLE_GLES1
+                static int32_t lastLoggedGles1ResolutionRoom = -1;
+                if (args.renderWidth > 0 && args.renderHeight > 0 &&
+                    lastLoggedGles1ResolutionRoom != runner->currentRoomIndex) {
+                    logInfo("GLES1 resolution: data.win=%ux%u room=%ux%u target=%dx%d framebuffer=%dx%d views=%s\n",
+                            (unsigned)gen8->defaultWindowWidth, (unsigned)gen8->defaultWindowHeight,
+                            (unsigned)runner->currentRoom->width, (unsigned)runner->currentRoom->height,
+                            gameW, gameH, fbWidth, fbHeight, runner->viewsEnabled ? "on" : "off");
+                    if (runner->viewsEnabled) {
+                        repeat(MAX_VIEWS, vi) {
+                            RuntimeView* view = &runner->views[vi];
+                            if (!view->enabled) continue;
+                            GMLCamera* camera = Runner_getCameraForView(runner, (int32_t)vi);
+                            logInfo("GLES1 view %d: port=%d,%d %dx%d camera=%d view=%d,%d %dx%d\n",
+                                    vi, view->portX, view->portY, view->portWidth, view->portHeight,
+                                    view->cameraId,
+                                    camera ? camera->viewX : 0, camera ? camera->viewY : 0,
+                                    camera ? camera->viewWidth : 0, camera ? camera->viewHeight : 0);
+                        }
+                    }
+                    lastLoggedGles1ResolutionRoom = runner->currentRoomIndex;
+                }
+#endif
 
                 // Widescreen hack: render into a surface grown toward the requested aspect to fake a different aspect
                 // ratio. The game's logical applicationWidth/Height is left untouched (so the reads above stay the real
@@ -1207,7 +1320,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // top/bottom). Runner_drawViews reads widescreenExtraWidth/Height to expand each view to match.
                 runner->widescreenExtraWidth = 0;
                 runner->widescreenExtraHeight = 0;
-                if (args.widescreenAspect > 0.0f && runner->usingAppSurface && gameW > 0 && gameH > 0) {
+                if (args.renderWidth <= 0 && args.renderHeight <= 0 && args.widescreenAspect > 0.0f && runner->usingAppSurface && gameW > 0 && gameH > 0) {
                     float nativeAspect = (float) gameW / (float) gameH;
                     if (args.widescreenAspect > nativeAspect) {
                         int32_t targetW = (int32_t) ((float) gameH * args.widescreenAspect + 0.5f);
@@ -1236,15 +1349,27 @@ int loop(CommandLineArgs args, const char *argv0) {
                 platformGetMousePos(&mx, &my);
                 Runner_updateMousePosition(runner, winW, winH, mx, my);
 
+                BSStall_phase(BS_STALL_VIEWS);
+                uint64_t profileViewsStart = BSProfile_start();
                 Runner_drawViews(runner, gameW, gameH, debugShowCollisionMasks);
+                BSProfile_end(BS_PERF_VIEWS, profileViewsStart);
+                BSStall_phase(BS_STALL_COMPOSE);
+                uint64_t profileComposeStart = BSProfile_start();
                 renderer->vtable->endFrameInit(renderer);
                 Runner_drawPost(runner, fbWidth, fbHeight);
                 renderer->vtable->endFrameEnd(renderer);
+                BSProfile_end(BS_PERF_COMPOSE, profileComposeStart);
+                BSStall_phase(BS_STALL_GUI);
+                uint64_t profileGuiStart = BSProfile_start();
                 Runner_drawGUI(runner, fbWidth, fbHeight, gameW, gameH);
+#ifdef ENABLE_GLES1
+                GLLegacyGLES1_flush();
+#endif
+                BSProfile_end(BS_PERF_GUI, profileGuiStart);
 
 #ifdef ENABLE_SCREENSHOTS
                 // Capture screenshot if this frame matches a requested frame
-                bool shouldScreenshot = hmget(args.screenshotFrames, runner->frameCount);
+                bool shouldScreenshot = hmlen(args.screenshotFrames)>0 && hmget(args.screenshotFrames, runner->frameCount);
 
                 if (shouldScreenshot || RunnerKeyboard_checkPressed(runner->keyboard, VK_F5)) {
                     captureScreenshot(0, args.screenshotPattern, runner->frameCount, fbWidth, fbHeight, true);
@@ -1252,7 +1377,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                 }
 
                 // Dump all surfaces if this frame matches a requested frame
-                bool shouldDumpSurfaces = hmget(args.screenshotSurfacesFrames, runner->frameCount);
+                bool shouldDumpSurfaces = hmlen(args.screenshotSurfacesFrames)>0 && hmget(args.screenshotSurfacesFrames, runner->frameCount);
 
                 if (shouldDumpSurfaces || RunnerKeyboard_checkPressed(runner->keyboard, VK_F6)) {
                     GLRenderer* gl = (GLRenderer*) renderer;
@@ -1272,9 +1397,37 @@ int loop(CommandLineArgs args, const char *argv0) {
                 }
 
                 // Only swap when there isn't a room change to match the original runner.
-                if (runner->pendingRoom == -1)
+#ifdef ENABLE_GLES1
+                BSStall_phase(BS_STALL_REPLAY);
+                if(adaptiveEnabled)adaptiveSkipped=GLLegacyGLES1_frameComplete(adaptiveSkipped);
+                if(bsProfileEnabled && adaptiveSkipped)++bsProfile.adaptiveSkipped;
+                if(bsProfileEnabled && !adaptiveSkipped)++bsProfile.rendered;
+#else
+                if (bsProfileEnabled) ++bsProfile.rendered;
+#endif
+                BSProfile_end(BS_PERF_RENDER, profileRenderStart);
+                if (runner->pendingRoom == -1
+#ifdef ENABLE_GLES1
+                    && !adaptiveSkipped
+#endif
+                ) {
+                    BSStall_phase(BS_STALL_PRESENT);
+                    uint64_t profilePresentStart = BSProfile_start();
+#ifdef USE_CRASH_SIGNAL_HANDLER
+                    bsCrashPhase=BS_CRASH_PRESENT;
+#endif
                     platformSwapBuffers();
+                    if(bsProfileEnabled)++bsProfile.presented;
+                    BSProfile_end(BS_PERF_PRESENT, profilePresentStart);
+                }
+                BSStall_phase(BS_STALL_ROOM);
+                uint64_t profileRoomStart = BSProfile_start();
+#ifdef USE_CRASH_SIGNAL_HANDLER
+                bsCrashPhase=BS_CRASH_ROOM;
+#endif
                 Runner_handlePendingRoomChange(runner);
+                BSProfile_end(BS_PERF_ROOM, profileRoomStart);
+                BSStall_phase(BS_STALL_OTHER);
             }
 
             if (RunnerKeyboard_checkPressed(runner->keyboard, VK_BACKSPACE)) {
@@ -1286,6 +1439,9 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
 
             // Limit frame rate to room speed (skip in headless mode for max speed!!)
+#ifdef USE_CRASH_SIGNAL_HANDLER
+            bsCrashPhase=BS_CRASH_PACING;
+#endif
             if (!args.headless && runner->currentRoom->speed > 0) {
                 bool fastForwardTabNow = RunnerKeyboard_checkPressed(runner->keyboard, VK_TAB);
                 if (args.fastForwardSpeed > 0.0 && fastForwardTabNow && !fastForwardTabPrev) {
@@ -1296,9 +1452,28 @@ int loop(CommandLineArgs args, const char *argv0) {
                 double effectiveSpeed = (args.fastForwardSpeed > 0.0 && fastForwardActive) ? args.fastForwardSpeed : args.speedMultiplier;
                 uint64_t targetFrameTime = 1000000000 / (runner->currentRoom->speed * effectiveSpeed);
                 uint64_t nextFrameTime = lastFrameTime + targetFrameTime;
+#ifdef ENABLE_GLES1
+                if(adaptivePaced && shouldStep && adaptivePacer.period==targetFrameTime && adaptivePacer.room==runner->currentRoomIndex) {
+                    nextFrameTime=BSAdaptivePacer_end(&adaptivePacer,frameStartNow,nowNanos(),adaptiveLogicElapsed,adaptiveSkipped);
+                    if(bsProfileEnabled){bsProfile.adaptiveFullWork=adaptivePacer.fullWork;bsProfile.adaptiveSkipWork=adaptivePacer.skipWork;}
+                }
+#endif
+                uint64_t profileSleepStart = BSProfile_start();
+#ifdef ENABLE_GLES1
+                BSStall_endFrame(!adaptiveSkipped);
+#else
+                BSStall_endFrame(true);
+#endif
                 platformSleepUntil(nextFrameTime);
+                BSProfile_end(BS_PERF_SLEEP, profileSleepStart);
             }
             lastFrameTime = nowNanos();
+#ifdef ENABLE_GLES1
+            BSStall_endFrame(!adaptiveSkipped);
+#else
+            BSStall_endFrame(true);
+#endif
+            BSProfile_frameEnd(frameStartNow, runner->currentRoomIndex);
         }
 
         saveInputRecording();
@@ -1310,6 +1485,7 @@ int loop(CommandLineArgs args, const char *argv0) {
         runner->pendingLaunchParameters = nullptr;
 
         // Cleanup
+        BSVideo_close(runner);
         runner->audioSystem->vtable->destroy(runner->audioSystem);
         runner->audioSystem = nullptr;
         renderer->vtable->destroy(renderer);

@@ -6,16 +6,15 @@
 
 #include <SDL/SDL.h>
 
-// --- Added for gl4es / EGL hardware support ---
-#include <EGL/egl.h>
-#include <GL/gl.h>
+// --- Added for native GLES 1.1 / EGL hardware support ---
+#include "egl_compat.h"
+#include <glad/glad.h>
+#ifdef ENABLE_GLES1
+#include "gl_legacy_gles1.h"
+#endif
 #include <dlfcn.h>
 
-// gl4es's bundled EGL/egl.h (see INTERFACE_INCLUDE_DIRECTORIES on the EGL
-// target in CMakeLists.txt) doesn't define all of these -- confirmed at
-// least EGL_OPENGL_ES1_BIT is missing. Guarding all nine defensively,
-// matching the working gl4es testbed reference, in case others are missing
-// too but haven't been hit yet.
+// Some EGL implementations omit optional constants from their headers.
 #ifndef EGL_SURFACE_TYPE
 #define EGL_SURFACE_TYPE 0x3033
 #endif
@@ -43,11 +42,19 @@
 #ifndef EGL_DEPTH_SIZE
 #define EGL_DEPTH_SIZE 0x3025
 #endif
+#ifndef EGL_RENDER_BUFFER
+#define EGL_RENDER_BUFFER 0x3086
+#endif
+#ifndef EGL_SWAP_BEHAVIOR
+#define EGL_SWAP_BEHAVIOR 0x3093
+#endif
 
 #include "common.h"
+#include "log.h"
 #include "input_recording.h"
 #include "platformdefs.h"
 #include "gettime.h"
+#include "performance.h"
 
 #ifndef SDL_BUTTON_WHEELUP
 #define SDL_BUTTON_WHEELUP 4
@@ -60,13 +67,38 @@
 static Runner *g_runner;
 static int32_t fbWidth, fbHeight;
 static SDL_Surface* scr;
+static bool g_fixedEGLFramebuffer;
+static unsigned g_fixedResizeReports;
 static SDL_Joystick* openJoysticks[MAX_GAMEPADS];
 
-// Handle to gl4es's libGL.so.1, captured at init so platformGetProcAddress()
-// below can dlsym straight off it instead of relying solely on
-// SDL_GL_GetProcAddress(), whose underlying resolution path on this target
-// (Nexell VR5 / gl4es) hasn't been verified.
-static void *g_gl4esHandle = NULL;
+static EGLDisplay g_eglDisplay = EGL_NO_DISPLAY;
+static EGLSurface g_eglSurface = EGL_NO_SURFACE;
+
+/* The fbcon surface and native EGL surface share the device framebuffer.
+ * Re-running SDL_SetVideoMode after EGL starts can free the SDL format and
+ * framebuffer storage while both APIs still reference it. Keep that physical
+ * mode for the lifetime of this EGL context; game cameras/surfaces are logical.
+ * Desktop SDL drivers and the software renderer keep their resize behavior. */
+static void sdl1PinEGLFramebuffer(void) {
+    g_fixedEGLFramebuffer=false;g_fixedResizeReports=0;
+#ifdef ENABLE_GLES1
+    if((gfx!=LEGACY_GL && gfx!=MODERN_GL) || !scr || !scr->format || scr->w<=0 || scr->h<=0 ||
+       g_eglDisplay==EGL_NO_DISPLAY || g_eglSurface==EGL_NO_SURFACE)return;
+    char driver[32]={0};
+    if(SDL_VideoDriverName(driver,sizeof(driver)) && strcmp(driver,"fbcon")==0) {
+        g_fixedEGLFramebuffer=true;fbWidth=scr->w;fbHeight=scr->h;
+    }
+#endif
+}
+static bool eglSwapDiagnosticsEnabled(void) {
+    if (logIsQuiet()) return false;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* value = getenv("BUTTERSCOTCH_GL_DIAGNOSTICS");
+        enabled = value && *value && *value != '0';
+    }
+    return enabled != 0;
+}
 
 typedef struct {
     bool valid;
@@ -264,9 +296,27 @@ bool platformGetScaledWindowSize(int32_t* outW, int32_t* outH) {
 
 void platformSetWindowSize(int32_t width, int32_t height) {
     if (width <= 0 || height <= 0) return;
-    fbWidth = width;
-    fbHeight = height;
-    scr = SDL_SetVideoMode(width, height, 0, (gfx == SOFTWARE ? 0 : SDL_OPENGL) | SDL_RESIZABLE);
+    if(g_fixedEGLFramebuffer) {
+        if((width!=fbWidth || height!=fbHeight) && g_fixedResizeReports<4) {
+            ++g_fixedResizeReports;
+            fprintf(stderr,"DISPLAY: fbcon EGL framebuffer stays %dx%d; game requested window %dx%d\n",
+                    fbWidth,fbHeight,width,height);
+        }
+        return;
+    }
+    if(scr && scr->format && scr->w==width && scr->h==height) {
+        fbWidth=scr->w;fbHeight=scr->h;return;
+    }
+    // SDL owns mode changes on the ordinary software/desktop path. Publish
+    // dimensions only after a valid result, and never retain a freed old
+    // surface pointer when SDL's mode change fails.
+    SDL_Surface* resized=SDL_SetVideoMode(width,height,0,SDL_RESIZABLE);
+    if(!resized || !resized->format || resized->w<=0 || resized->h<=0) {
+        scr=NULL;
+        logWarn("SDL: window resize to %dx%d failed: %s\n",width,height,SDL_GetError());
+        return;
+    }
+    scr=resized;fbWidth=scr->w;fbHeight=scr->h;
 }
 
 void platformGetMousePos(double *xPos, double *yPos) {
@@ -283,39 +333,13 @@ static bool platformGetWindowFocus(void) {
 }
 
 bool platformInit(int32_t reqW, int32_t reqH, const char *title, bool headless) {
+    g_fixedEGLFramebuffer=false;g_fixedResizeReports=0;
     if (headless && gfx != SOFTWARE) {
         logError("Headless mode on SDL 1.2 requires the software renderer!\n");
         return false;
     }
 
-    // --- Load the real VR5 driver + gl4es *before* SDL touches anything
-    // GL-related. SDL_SetVideoMode(..., SDL_OPENGL, ...) below may probe
-    // or bind GL symbols as soon as it's called, so libvr5.so must already
-    // be resident and globally visible (gl4es resolves it internally via
-    // dlsym), and gl4es's own libGL.so.1 must already be loaded too.
-    fprintf(stderr, "=== [BUTTERSCOTCH] Loading VR5 driver / gl4es ===\n");
-    // libcompat_shim.so must load first, with RTLD_GLOBAL, before anything
-    // touches vr5/EGL. It provides __ctype_b / __fgetc_unlocked (libc
-    // symbols libvr5.so needs that this toolchain's libc doesn't export
-    // directly) and also interposes eglInitialize itself -- loading it
-    // after libEGL.so would let libEGL.so's own eglInitialize bind first.
-    if (dlopen("libcompat_shim.so", RTLD_LAZY | RTLD_GLOBAL)) {
-        fprintf(stderr, "[BUTTERSCOTCH] SUCCESS: dlopen('libcompat_shim.so')\n");
-    } else {
-        logWarn("[BUTTERSCOTCH] WARNING: dlopen('libcompat_shim.so') failed: %s\n", dlerror());
-    }
-    if (dlopen("libvr5.so", RTLD_LAZY | RTLD_GLOBAL)) {
-        fprintf(stderr, "[BUTTERSCOTCH] SUCCESS: dlopen('libvr5.so')\n");
-    } else {
-        logWarn("[BUTTERSCOTCH] WARNING: dlopen('libvr5.so') failed: %s\n", dlerror());
-    }
-    g_gl4esHandle = dlopen("libGL.so.1", RTLD_LAZY | RTLD_GLOBAL);
-    if (g_gl4esHandle) {
-        fprintf(stderr, "[BUTTERSCOTCH] SUCCESS: dlopen('libGL.so.1') at %p\n", g_gl4esHandle);
-    } else {
-        logWarn("[BUTTERSCOTCH] WARNING: dlopen('libGL.so.1') failed: %s\n", dlerror());
-    }
-
+    // Load the LF2000 compatibility shim and GPU driver before EGL initialization.
     // Init SDL
     if (SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER|SDL_INIT_JOYSTICK)) {
         // Previously just logged "Failed to initialize SDL" with no detail
@@ -344,7 +368,29 @@ bool platformInit(int32_t reqW, int32_t reqH, const char *title, bool headless) 
     fbWidth = reqW;
     fbHeight = reqH;
     if(!headless) {
-        scr = SDL_SetVideoMode(fbWidth, fbHeight, 0, (gfx == SOFTWARE ? 0 : SDL_OPENGL) | SDL_RESIZABLE);
+        // NOTE: this used to request SDL_OPENGL for LEGACY_GL/MODERN_GL,
+        // i.e. `(gfx == SOFTWARE ? 0 : SDL_OPENGL) | SDL_RESIZABLE`. Removed.
+        //
+        // SDL_OPENGL tells SDL's own fbcon driver to set up *its own*
+        // internal notion of a GL-capable surface, including whatever
+        // VT-switch logic that entails inside libSDL-1.2.so.0 itself --
+        // separate from, and redundant with, the EGL setup below, which
+        // does the entire GL context/surface creation manually regardless
+        // (eglGetDisplay/eglCreateContext/eglCreateWindowSurface/
+        // eglMakeCurrent), matching the native GLES 1.1 testbed exactly. The known-
+        // working cube_test reference never requests SDL_OPENGL either --
+        // it uses plain SDL_SWSURFACE (which is literally 0 in SDL 1.2) and
+        // does its own EGL setup entirely independently of SDL.
+        //
+        // Requesting SDL_OPENGL here was the likely cause of a
+        // vt_event_wait kernel hang on real hardware: SDL's own GL/VT-mode
+        // logic in fbcon appears to never complete on this hardware's
+        // kernel, even though nothing else was contending for the VT.
+        // Since platformSwapBuffers() below now calls eglSwapBuffers()
+        // directly instead of SDL_GL_SwapBuffers(), dropping SDL_OPENGL
+        // doesn't lose anything -- SDL was never the one actually driving
+        // the GL context or the swap.
+        scr = SDL_SetVideoMode(fbWidth, fbHeight, 0, SDL_RESIZABLE);
         if (!scr && gfx == SOFTWARE) {
             SDL_Rect** modes = SDL_ListModes(NULL, SDL_FULLSCREEN);
             if (modes && modes != (SDL_Rect**) -1 && modes[0]) {
@@ -362,11 +408,11 @@ bool platformInit(int32_t reqW, int32_t reqH, const char *title, bool headless) 
     }
 
     // --- EGL Context Setup ---
-    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (display != EGL_NO_DISPLAY) {
+    g_eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (g_eglDisplay != EGL_NO_DISPLAY) {
         EGLint major, minor;
-        if (eglInitialize(display, &major, &minor)) {
-            fprintf(stderr, "[BUTTERSCOTCH] SUCCESS: EGL Initialized (Version %d.%d)\n", major, minor);
+        if (eglInitialize(g_eglDisplay, &major, &minor)) {
+            logInfo("[BUTTERSCOTCH] SUCCESS: EGL Initialized (Version %d.%d)\n", major, minor);
             const EGLint attribs[] = {
                 EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
                 EGL_RENDERABLE_TYPE, EGL_OPENGL_ES1_BIT,
@@ -375,48 +421,42 @@ bool platformInit(int32_t reqW, int32_t reqH, const char *title, bool headless) 
             };
             EGLConfig config;
             EGLint numConfigs;
-            if (eglChooseConfig(display, attribs, &config, 1, &numConfigs) && numConfigs > 0) {
-                fprintf(stderr, "[BUTTERSCOTCH] SUCCESS: eglChooseConfig found valid config (Count: %d)\n", numConfigs);
-                EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, NULL);
+            if (eglChooseConfig(g_eglDisplay, attribs, &config, 1, &numConfigs) && numConfigs > 0) {
+                logInfo("[BUTTERSCOTCH] SUCCESS: eglChooseConfig found valid config (Count: %d)\n", numConfigs);
+                EGLContext context = eglCreateContext(g_eglDisplay, config, EGL_NO_CONTEXT, NULL);
                 if (context == EGL_NO_CONTEXT) {
                     logError("[BUTTERSCOTCH] ERROR: eglCreateContext failed (Error: 0x%X)\n", eglGetError());
                 } else {
-                    fprintf(stderr, "[BUTTERSCOTCH] SUCCESS: EGL Context created (%p)\n", context);
+                    logInfo("[BUTTERSCOTCH] SUCCESS: EGL Context created (%p)\n", context);
                 }
-                EGLSurface surface = eglCreateWindowSurface(display, config, (EGLNativeWindowType)NULL, NULL);
-                if (surface == EGL_NO_SURFACE) {
+                g_eglSurface = eglCreateWindowSurface(g_eglDisplay, config, (EGLNativeWindowType)NULL, NULL);
+                if (g_eglSurface == EGL_NO_SURFACE) {
                     logError("[BUTTERSCOTCH] ERROR: eglCreateWindowSurface failed (Error: 0x%X)\n", eglGetError());
                 } else {
-                    fprintf(stderr, "[BUTTERSCOTCH] SUCCESS: EGL Window Surface created (%p)\n", surface);
+                    logInfo("[BUTTERSCOTCH] SUCCESS: EGL Window Surface created (%p)\n", g_eglSurface);
                 }
-                if (context != EGL_NO_CONTEXT && surface != EGL_NO_SURFACE) {
+                if (context != EGL_NO_CONTEXT && g_eglSurface != EGL_NO_SURFACE) {
                     // NOTE: eglMakeCurrent's return value used to be
                     // discarded here, so this always printed SUCCESS
                     // whether or not it actually was one.
-                    if (eglMakeCurrent(display, surface, surface, context)) {
-                        fprintf(stderr, "[BUTTERSCOTCH] SUCCESS: EGL Context and Surface made current!\n");
-
-                        // Definitive end-to-end check: if this prints real
-                        // values (not a segfault, not empty strings), the
-                        // whole libcompat_shim.so -> libvr5.so -> gl4es ->
-                        // EGL chain is genuinely alive, not just each piece
-                        // individually loading without error. Resolved via
-                        // dlsym rather than a direct call since GLAD hasn't
-                        // been initialized yet at this point -- this
-                        // mirrors the gl4es testbed's own diagnostic dump.
-                        if (g_gl4esHandle) {
-                            typedef const char* (*PFNGLGETSTRINGPROC)(unsigned int);
-                            PFNGLGETSTRINGPROC glGetString_ = (PFNGLGETSTRINGPROC)dlsym(g_gl4esHandle, "glGetString");
-                            if (glGetString_) {
-                                fprintf(stderr, "----------------------------------------\n");
-                                fprintf(stderr, "[BUTTERSCOTCH] GL Vendor:   %s\n", glGetString_(0x1F00) /* GL_VENDOR */);
-                                fprintf(stderr, "[BUTTERSCOTCH] GL Renderer: %s\n", glGetString_(0x1F01) /* GL_RENDERER */);
-                                fprintf(stderr, "[BUTTERSCOTCH] GL Version:  %s\n", glGetString_(0x1F02) /* GL_VERSION */);
-                                fprintf(stderr, "----------------------------------------\n");
-                            } else {
-                                logError("[BUTTERSCOTCH] ERROR: dlsym('glGetString') off gl4es handle failed -- gl4es is loaded but may not be functional\n");
-                            }
+                    if (eglMakeCurrent(g_eglDisplay, g_eglSurface, g_eglSurface, context)) {
+                        logInfo("[BUTTERSCOTCH] SUCCESS: EGL Context and Surface made current!\n");
+                        sdl1PinEGLFramebuffer();
+                        if (eglSwapInterval(g_eglDisplay, 1)) {
+                            logInfo("[BUTTERSCOTCH] SUCCESS: EGL swap interval set to 1 (vsync)\n");
+                        } else {
+                            logWarn("[BUTTERSCOTCH] EGL swap interval 1 unavailable (Error: 0x%X)\n", eglGetError());
                         }
+                        if (eglSwapDiagnosticsEnabled()) {
+                            EGLint renderBuffer = -1;
+                            EGLint swapBehavior = -1;
+                            EGLBoolean renderBufferOk = eglQuerySurface(g_eglDisplay, g_eglSurface, EGL_RENDER_BUFFER, &renderBuffer);
+                            EGLBoolean swapBehaviorOk = eglQuerySurface(g_eglDisplay, g_eglSurface, EGL_SWAP_BEHAVIOR, &swapBehavior);
+                            fprintf(stderr, "[BUTTERSCOTCH] EGL surface buffer=%s0x%x swap-behavior=%s0x%x\n",
+                                    renderBufferOk ? "" : "query-failed/", renderBuffer,
+                                    swapBehaviorOk ? "" : "query-failed/", swapBehavior);
+                        }
+
                     } else {
                         logError("[BUTTERSCOTCH] ERROR: eglMakeCurrent failed (Error: 0x%X)\n", eglGetError());
                     }
@@ -435,11 +475,13 @@ bool platformInit(int32_t reqW, int32_t reqH, const char *title, bool headless) 
     SDL_WM_SetCaption(title, NULL);
 
     SDL_EnableKeyRepeat(0, 0);
+    SDL_EnableUNICODE(1);
 
     return true;
 }
 
 void platformExit(void) {
+    g_fixedEGLFramebuffer=false;g_fixedResizeReports=0;
     for (int i = 0; i < MAX_GAMEPADS; i++) {
         if (openJoysticks[i]) {
             SDL_JoystickClose(openJoysticks[i]);
@@ -487,6 +529,9 @@ void Runner_setNextFrame(uint32_t* framebuffer, int width, int height) {
 #endif
 
 void platformSwapBuffers(void) {
+#ifdef ENABLE_GLES1
+    GLLegacyGLES1_flush();
+#endif
 #ifdef ENABLE_SW_RENDERER
     if(gfx == SOFTWARE) {
         if (!scr)
@@ -496,8 +541,54 @@ void platformSwapBuffers(void) {
     }
 #endif
 #if defined(ENABLE_LEGACY_GL) || defined(ENABLE_MODERN_GL)
-    if (gfx == LEGACY_GL || gfx == MODERN_GL)
-        SDL_GL_SwapBuffers();
+    if (gfx == LEGACY_GL || gfx == MODERN_GL) {
+        // NOTE: this used to call SDL_GL_SwapBuffers(), which only does
+        // anything meaningful when SDL_SetVideoMode() was called with
+        // SDL_OPENGL -- it no longer is (see that call site's comment), so
+        // this has to go straight through EGL instead, matching the native GLES 1.1
+        // testbed's own render loop exactly.
+        // The renderer's application-surface blit occurs before GUI and
+        // post-frame drawing. The framebuffer copy completes before this
+        // final EGL swap is required to present that completed frame.
+        if (g_eglDisplay != EGL_NO_DISPLAY && g_eglSurface != EGL_NO_SURFACE) {
+            if (BSProfile_sampleGpu()) {
+                uint64_t probeStart = BSProfile_start();
+                glFinish();
+                BSProfile_end(BS_PERF_GPU_WAIT, probeStart);
+                ++bsProfile.gpuSamples;
+            }
+            bool diagnose = eglSwapDiagnosticsEnabled();
+            uint64_t start = diagnose ? nowNanos() : 0;
+            EGLBoolean swapped = eglSwapBuffers(g_eglDisplay, g_eglSurface);
+            if (diagnose) {
+                static uint32_t samples;
+                static uint64_t sumNs;
+                static uint64_t minNs = UINT64_MAX;
+                static uint64_t maxNs;
+                uint64_t elapsed = nowNanos() - start;
+                samples++;
+                sumNs += elapsed;
+                if (elapsed < minNs) minNs = elapsed;
+                if (elapsed > maxNs) maxNs = elapsed;
+                if (samples >= 120) {
+                    fprintf(stderr, "[BUTTERSCOTCH] EGL swap 120-frame timing: avg=%.2fms min=%.2fms max=%.2fms result=%s\n",
+                            (double)sumNs / samples / 1000000.0,
+                            (double)minNs / 1000000.0,
+                            (double)maxNs / 1000000.0,
+                            swapped ? "ok" : "failed");
+                    samples = 0;
+                    sumNs = 0;
+                    minNs = UINT64_MAX;
+                    maxNs = 0;
+                }
+            }
+            if (!swapped) {
+                static uint32_t swapFailures;
+                if (swapFailures++ < 8)
+                    fprintf(stderr, "[BUTTERSCOTCH] eglSwapBuffers failed (Error: 0x%X)\n", eglGetError());
+            }
+        }
+    }
 #endif
 }
 
@@ -533,21 +624,37 @@ void platformLog(logType type, const char* fmt, va_list args) {
 #if defined(ENABLE_MODERN_GL) || defined(ENABLE_LEGACY_GL)
 
 void *platformGetProcAddress(const char *name) {
-    // Prefer resolving straight off gl4es's handle: it's the specific
-    // libGL.so.1 dlopen'd in platformInit(), so this guarantees GLAD (or
-    // anything else calling this) binds to gl4es rather than whatever
-    // SDL_GL_GetProcAddress's resolution path happens to find on this
-    // target, which hasn't been verified.
-    if (g_gl4esHandle) {
-        void *sym = dlsym(g_gl4esHandle, name);
-        if (sym) return sym;
-    }
-    return SDL_GL_GetProcAddress(name);
+    return (void *)eglGetProcAddress(name);
 }
 
 #endif
 
+#include "sdl1_leapfrog_keys.h"
+
+static bool leapfrogInputProfile(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* profile = getenv("BUTTERSCOTCH_INPUT_PROFILE");
+        enabled = profile && strcmp(profile, "leapfrog") == 0;
+    }
+    return enabled != 0;
+}
+
+static bool leapfrogMenuOnModifier(void) {
+    static int modifier = -1;
+    if (modifier < 0) {
+        const char* key = getenv("BUTTERSCOTCH_MENU_KEY");
+        modifier = !(key && (*key == 'h' || *key == 'H'));
+    }
+    return modifier != 0;
+}
+
 static int32_t SDLKeyToGml(int sdlkey) {
+    if (leapfrogInputProfile()) {
+        int32_t key;
+        unsigned character;
+        if (leapfrogSDLKey(sdlkey, leapfrogMenuOnModifier(), &key, &character)) return key;
+    }
     // Letters and numbers are the same as GML
     if (sdlkey >= 'a' && sdlkey <= 'z') return toupper(sdlkey);
     if (sdlkey >= '0' && sdlkey <= '9') return sdlkey;
@@ -588,6 +695,15 @@ static int32_t SDLKeyToGml(int sdlkey) {
         case SDLK_PAGEDOWN:  return VK_PAGEDOWN;
         default:             return -1; // Unknown
     }
+}
+
+static unsigned SDLKeyCharacter(int sdlKey, unsigned unicode) {
+    if (leapfrogInputProfile()) {
+        int32_t key;
+        unsigned character;
+        if (leapfrogSDLKey(sdlKey, leapfrogMenuOnModifier(), &key, &character)) return character;
+    }
+    return unicode;
 }
 
 static void platformResetJoysticks(void) {
@@ -721,6 +837,9 @@ bool platformHandleEvents(void) {
     while (SDL_PollEvent(&e)) {
         switch(e.type) {
             case SDL_ACTIVEEVENT:
+                if ((e.active.state & SDL_APPINPUTFOCUS) && !e.active.gain &&
+                    !InputRecording_isPlaybackActive(globalInputRecording))
+                    RunnerKeyboard_clear(g_runner->keyboard, VK_ANYKEY);
                 if ((e.active.state & SDL_APPINPUTFOCUS) && e.active.gain) {
                     platformResetJoysticks();
                 }
@@ -734,25 +853,11 @@ bool platformHandleEvents(void) {
                 if (InputRecording_isPlaybackActive(globalInputRecording)) break;
 
                 int32_t finalGmlKey = SDLKeyToGml(e.key.keysym.sym);
-                unsigned int forceChar = 0;
-
-                // Re-shuffled to correct the cross-wiring
-                if (e.key.keysym.sym == 98 || e.key.keysym.sym == 'b') {          // Physical A button
-                    finalGmlKey = 'Z'; // Force Action (Z)
-                    forceChar = 'z';
-                } else if (e.key.keysym.sym == 97 || e.key.keysym.sym == 'a') {  // Physical B button
-                    finalGmlKey = 'X'; // Force Back (X)
-                    forceChar = 'x';
-                } else if (e.key.keysym.sym == 104 || e.key.keysym.sym == 'h') { // Physical Home button
-                    finalGmlKey = 'C'; // Force Menu (C)
-                    forceChar = 'c';
-                }
-
-                RunnerKeyboard_onKeyDown(g_runner->keyboard, finalGmlKey);
-                if (e.key.keysym.unicode != 0)
-                    RunnerKeyboard_onCharacter(g_runner->keyboard, e.key.keysym.unicode);
-                else if (forceChar != 0)
-                    RunnerKeyboard_onCharacter(g_runner->keyboard, forceChar);
+                if (finalGmlKey >= 0)
+                    RunnerKeyboard_onKeyDown(g_runner->keyboard, finalGmlKey);
+                unsigned character = SDLKeyCharacter(e.key.keysym.sym, e.key.keysym.unicode);
+                if (character != 0)
+                    RunnerKeyboard_onCharacter(g_runner->keyboard, character);
                 break;
             case SDL_KEYUP:
                 // During playback, suppress real keyboard input
@@ -778,9 +883,7 @@ bool platformHandleEvents(void) {
                 }
                 break;
             case SDL_VIDEORESIZE:
-                fbWidth = e.resize.w;
-                fbHeight = e.resize.h;
-                scr = SDL_SetVideoMode(fbWidth, fbHeight, 0, (gfx == SOFTWARE ? 0 : SDL_OPENGL) | SDL_RESIZABLE);
+                platformSetWindowSize(e.resize.w,e.resize.h);
                 break;
             case SDL_QUIT:
                 return true;

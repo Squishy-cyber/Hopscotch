@@ -2212,16 +2212,20 @@ static int find_extensionsGL(void) {
 	return 1;
 }
 
+static int glad_is_gles_cm_1_0 = 0;
+
 static void find_coreGL(void) {
 
     /* Thank you @elmindreda
      * https://github.com/elmindreda/greg/blob/master/templates/greg.c.in#L176
      * https://github.com/glfw/glfw/blob/master/src/context.c#L36
      */
-    int i, major, minor;
+    int i, major = 0, minor = 0;
+    int is_es_cm = 0;
 
     const char* version;
     const char* prefixes[] = {
+        "OpenGL ES CM ",
         "OpenGL ES-CM ",
         "OpenGL ES-CL ",
         "OpenGL ES ",
@@ -2234,6 +2238,7 @@ static void find_coreGL(void) {
     for (i = 0;  prefixes[i];  i++) {
         const size_t length = strlen(prefixes[i]);
         if (strncmp(version, prefixes[i], length) == 0) {
+            is_es_cm = (i == 0 || i == 1);
             version += length;
             break;
         }
@@ -2247,6 +2252,7 @@ static void find_coreGL(void) {
 #endif
 
     GLVersion.major = major; GLVersion.minor = minor;
+    glad_is_gles_cm_1_0 = is_es_cm && major == 1 && minor == 0;
     max_loaded_major = major; max_loaded_minor = minor;
 	GLAD_GL_VERSION_1_0 = (major == 1 && minor >= 0) || major > 1;
 	GLAD_GL_VERSION_1_1 = (major == 1 && minor >= 1) || major > 1;
@@ -2274,8 +2280,13 @@ int gladLoadGLLoader(GLADloadproc load) {
 	if(glGetString == NULL) return 0;
 	if(glGetString(GL_VERSION) == NULL) return 0;
 	find_coreGL();
+	/* ES-CM 1.0 includes the common vertex-array and texture-object calls
+	 * used from desktop GL 1.1. Enable that loader block for the GLES1 API. */
+	if (glad_is_gles_cm_1_0) GLAD_GL_VERSION_1_1 = 1;
 	load_GL_VERSION_1_0(load);
 	load_GL_VERSION_1_1(load);
+	if (glad_is_gles_cm_1_0)
+		glad_glActiveTexture = (PFNGLACTIVETEXTUREPROC)load("glActiveTexture");
 	load_GL_VERSION_1_2(load);
 	load_GL_VERSION_1_3(load);
 	load_GL_VERSION_1_4(load);

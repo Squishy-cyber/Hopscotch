@@ -15,6 +15,11 @@
 // Forward decl for Instance_structDecRef
 struct Runner;
 
+typedef struct {
+    GMLReal left, right, top, bottom;
+    bool valid;
+} InstanceBBox;
+
 struct Instance {
     uint32_t instanceId;
     int32_t objectIndex;

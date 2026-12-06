@@ -32,6 +32,8 @@ set(VITA_VERSION  "01.00")
 set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
 endif()
 
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src/nativeScripts")
+
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -112,6 +114,10 @@ option(ENABLE_WAD14 "Enable support for WAD Version 14 and below" ON)
 option(ENABLE_WAD16 "Enable support for WAD Version 15/16" ON)
 option(ENABLE_WAD17 "Enable support for WAD Version 17" ON)
 option(ENABLE_LEGACY_GL "Enable the legacy OpenGL renderer" ON)
+option(ENABLE_GLES1 "Build the legacy renderer directly against OpenGL ES 1.1" OFF)
+if(ENABLE_GLES1)
+    add_compile_definitions(ENABLE_GLES1)
+endif()
 option(ENABLE_MODERN_GL "Enable the modern OpenGL renderer" ON)
 option(ENABLE_SW_RENDERER "Enable the software renderer" ON)
 if(NOT ENABLE_WAD14 AND NOT ENABLE_WAD16 AND NOT ENABLE_WAD17)
@@ -146,6 +152,11 @@ if(PLATFORM STREQUAL "web-meta")
     )
 else()
     file(GLOB SOURCES src/*.c)
+    file(GLOB_RECURSE BS_NATIVE_SCRIPT_SOURCES CONFIGURE_DEPENDS src/nativeScripts/*.c)
+    if(NOT MSVC)
+        set_source_files_properties(${BS_NATIVE_SCRIPT_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+    endif()
+    list(APPEND SOURCES ${BS_NATIVE_SCRIPT_SOURCES})
     # These platforms haven't been converted to the refactored system yet.
     # This list should NEVER grow, all new platforms should use the new system.
     if(PLATFORM STREQUAL "ps2" OR PLATFORM STREQUAL "ps3" OR PLATFORM STREQUAL "web" OR PLATFORM STREQUAL "android")
@@ -233,9 +244,7 @@ target_compile_options(sha1 PRIVATE -w)
 # file with no SONAME of its own.
 link_directories("/home/squishy/src/leapfrog/retroleap/output/host/arm-buildroot-linux-gnueabi/sysroot/usr/lib")
 
-target_include_directories(butterscotch PRIVATE
-    /home/squishy/src/leapfrog/retroleap/output/build/xash3d-fwgs-origin_master/3rdparty/gl4es/gl4es/include
-)
+
 
 # Base64 implementation
 target_sources(butterscotch PRIVATE vendor/base64/base64.c)
@@ -373,7 +382,7 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "des
         # (operator new/delete, __gxx_personality_v0, __cxa_pure_virtual,
         # RTTI vtables) isn't pulled in automatically. Same reasoning as
         # why the vita branch below links stdc++ for vitaGL.
-        set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} EGL stdc++)
+        set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} EGL GLESv1_CM stdc++)
         # libEGL.so / libvr5.so are proprietary Leapfrog blobs that reference
         # a handful of symbols (__ctype_b, __fgetc_unlocked) only satisfied
         # at runtime, by dlopen'ing libcompat_shim.so with RTLD_GLOBAL
@@ -856,4 +865,110 @@ elseif(PLATFORM STREQUAL "desktop")
     target_link_libraries(butterscotch PRIVATE SDL stb_ds ${PLATFORM_LIBRARIES} m EGL dl)
 else()
     message(FATAL_ERROR "Unknown platform! ${PLATFORM}")
+endif()
+
+# Fixed-point Vorbis for CPUs without a hardware FPU. Keep the existing decoder
+# as a fallback and build Tremor into both runner variants without libvorbisidec.
+option(BUTTERSCOTCH_AUDIO_TREMOR "Use the fixed-point Tremor Ogg decoder" ${ENABLE_GLES1})
+if(BUTTERSCOTCH_AUDIO_TREMOR)
+    if(NOT AUDIO_BACKEND STREQUAL "miniaudio")
+        message(FATAL_ERROR "Tremor currently requires the miniaudio backend")
+    endif()
+    find_path(BS_TREMOR_OGG_INCLUDE_DIR ogg/ogg.h REQUIRED)
+    find_library(BS_TREMOR_OGG_LIBRARY ogg REQUIRED)
+    set(_bs_tremor_dir ${CMAKE_SOURCE_DIR}/vendor/tremor)
+    add_library(bs_tremor STATIC
+        ${_bs_tremor_dir}/mdct.c ${_bs_tremor_dir}/block.c ${_bs_tremor_dir}/window.c
+        ${_bs_tremor_dir}/synthesis.c ${_bs_tremor_dir}/info.c ${_bs_tremor_dir}/floor1.c
+        ${_bs_tremor_dir}/floor0.c ${_bs_tremor_dir}/vorbisfile.c ${_bs_tremor_dir}/res012.c
+        ${_bs_tremor_dir}/mapping0.c ${_bs_tremor_dir}/registry.c
+        ${_bs_tremor_dir}/codebook.c ${_bs_tremor_dir}/sharedbook.c)
+    target_include_directories(bs_tremor SYSTEM PUBLIC ${_bs_tremor_dir} ${BS_TREMOR_OGG_INCLUDE_DIR})
+    target_link_libraries(bs_tremor PUBLIC ${BS_TREMOR_OGG_LIBRARY})
+    set_target_properties(bs_tremor PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(bs_tremor PRIVATE -fsigned-char -fwrapv -fno-strict-aliasing -fno-fast-math)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|ARM)")
+            target_compile_definitions(bs_tremor PRIVATE _ARM_ASSEM_)
+            target_compile_options(bs_tremor PRIVATE -marm)
+        endif()
+    endif()
+    target_compile_definitions(butterscotch PRIVATE BS_AUDIO_TREMOR=1)
+    target_link_libraries(butterscotch PRIVATE bs_tremor)
+endif()
+
+# LF2000 can keep its diagnostic binary while shipping a quiet renderer without
+# performance counters, timers, reports or handler tables in RAM.
+# Reuse the FFmpeg libraries installed for Retroleap's menu video player.
+# Playback remains in the game renderer/mixer; a separate SDL process would
+# take over the framebuffer and prevent GameMaker callbacks and captions.
+option(BUTTERSCOTCH_FFMPEG_VIDEO "Enable FFmpeg video playback in the GLES/miniaudio runner" ${ENABLE_GLES1})
+if(BUTTERSCOTCH_FFMPEG_VIDEO)
+    if(NOT ENABLE_GLES1 OR NOT AUDIO_BACKEND STREQUAL "miniaudio")
+        message(FATAL_ERROR "FFmpeg video currently requires GLES1 and miniaudio")
+    endif()
+    find_path(BS_AV_INCLUDE libavformat/avformat.h REQUIRED)
+    target_include_directories(butterscotch SYSTEM PRIVATE ${BS_AV_INCLUDE})
+    foreach(_bs_av avformat avcodec swscale swresample avutil)
+        find_library(BS_${_bs_av}_LIBRARY ${_bs_av} REQUIRED)
+        target_link_libraries(butterscotch PRIVATE ${BS_${_bs_av}_LIBRARY})
+    endforeach()
+    target_compile_definitions(butterscotch PRIVATE BS_FFMPEG_VIDEO=1)
+    set_source_files_properties(src/video_decoder.c src/video_player.c PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
+endif()
+
+option(BUTTERSCOTCH_BUILD_NOPROFILE "Build an additional executable without render profiling" OFF)
+if(BUTTERSCOTCH_BUILD_NOPROFILE)
+    if(NOT PLATFORM STREQUAL "desktop")
+        message(FATAL_ERROR "The no-profile companion currently supports desktop backends only")
+    endif()
+    get_target_property(_bs_sources butterscotch SOURCES)
+    list(FILTER _bs_sources EXCLUDE REGEX "/profiler[.]c$")
+    add_executable(butterscotch-noprofile ${_bs_sources})
+    foreach(_bs_property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES LINK_OPTIONS LINK_DIRECTORIES)
+        get_target_property(_bs_value butterscotch ${_bs_property})
+        if(_bs_value)
+            set_property(TARGET butterscotch-noprofile PROPERTY ${_bs_property} "${_bs_value}")
+        endif()
+    endforeach()
+    target_compile_definitions(butterscotch-noprofile PRIVATE BS_PROFILE_COMPILED_OUT=1)
+    # The VM diagnostics are independently enabled in desktop builds. Remove
+    # their per-instruction checks and context fields from the quiet companion.
+    if(MSVC)
+        target_compile_options(butterscotch-noprofile PRIVATE
+            /UENABLE_VM_GML_PROFILER /UENABLE_VM_OPCODE_PROFILER /UENABLE_VM_TRACING /UENABLE_VM_STUB_LOGS)
+    else()
+        target_compile_options(butterscotch-noprofile PRIVATE
+            -UENABLE_VM_GML_PROFILER -UENABLE_VM_OPCODE_PROFILER -UENABLE_VM_TRACING -UENABLE_VM_STUB_LOGS)
+    endif()
+endif()
+
+# PERF summaries do not use the interpreter's optional tracing/CLI profilers.
+# Keep LF2000 diagnostics close to quiet gameplay cost; retain stub/error logs.
+option(BUTTERSCOTCH_GLES_LIGHT_DIAGNOSTICS "Exclude unused VM tracing from GLES diagnostic companion" ON)
+if(BUTTERSCOTCH_BUILD_NOPROFILE AND ENABLE_GLES1 AND BUTTERSCOTCH_GLES_LIGHT_DIAGNOSTICS)
+    if(MSVC)
+        target_compile_options(butterscotch PRIVATE /UENABLE_VM_GML_PROFILER /UENABLE_VM_OPCODE_PROFILER /UENABLE_VM_TRACING)
+    else()
+        target_compile_options(butterscotch PRIVATE -UENABLE_VM_GML_PROFILER -UENABLE_VM_OPCODE_PROFILER -UENABLE_VM_TRACING)
+    endif()
+endif()
+
+# A separate process converts external music once, then releases all encoder RAM
+# before the runner starts. The game executables do not link libvorbisenc.
+option(BUTTERSCOTCH_BUILD_MONO_PREPARE "Build the in-place Ogg mono preparation tool" OFF)
+if(BUTTERSCOTCH_BUILD_MONO_PREPARE)
+    if(NOT UNIX)
+        message(FATAL_ERROR "The mono preparation tool currently requires POSIX file operations")
+    endif()
+    find_path(BS_VORBIS_INCLUDE_DIR vorbis/vorbisenc.h REQUIRED)
+    find_library(BS_VORBISFILE_LIBRARY vorbisfile REQUIRED)
+    find_library(BS_VORBISENC_LIBRARY vorbisenc REQUIRED)
+    find_library(BS_VORBIS_LIBRARY vorbis REQUIRED)
+    find_library(BS_OGG_LIBRARY ogg REQUIRED)
+    add_executable(butterscotch-audio-mono tools/audio_mono_prepare.c)
+    target_include_directories(butterscotch-audio-mono SYSTEM PRIVATE ${BS_VORBIS_INCLUDE_DIR})
+    target_compile_options(butterscotch-audio-mono PRIVATE -fno-fast-math)
+    target_link_libraries(butterscotch-audio-mono PRIVATE
+        ${BS_VORBISFILE_LIBRARY} ${BS_VORBISENC_LIBRARY} ${BS_VORBIS_LIBRARY} ${BS_OGG_LIBRARY} m)
 endif()

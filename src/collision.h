@@ -8,6 +8,7 @@
 #include "vm.h"
 
 #include "math_compat.h"
+#include "string_compat.h"
 
 // Checks if an instance matches a collision target.
 // target >= INSTANCE_ID_BASE: instance ID (match specific instance)
@@ -19,16 +20,20 @@ static inline bool Collision_matchesTarget(DataWin* dataWin, Instance* inst, int
     return VM_isObjectOrDescendant(dataWin, inst->objectIndex, target);
 }
 
-typedef struct {
-    GMLReal left, right, top, bottom;
-    bool valid;
-} InstanceBBox;
-
 // Returns the collision sprite for an instance (mask sprite if set, else display sprite)
 static inline Sprite* Collision_getSprite(DataWin* dataWin, Instance* inst) {
     int32_t sprIdx = (inst->maskIndex >= 0) ? inst->maskIndex : inst->spriteIndex;
     if (0 > sprIdx || (uint32_t) sprIdx >= dataWin->sprt.count) return nullptr;
     return &dataWin->sprt.sprites[sprIdx];
+}
+
+// Bit comparisons avoid software float comparisons on ARM9 and distinguish
+// signed zero. Identical NaN payloads also produce the same computed bounds.
+static inline bool Collision_sameFloatBits(float a, float b) {
+    uint32_t aBits, bBits;
+    memcpy(&aBits, &a, sizeof(aBits));
+    memcpy(&bBits, &b, sizeof(bBits));
+    return aBits == bBits;
 }
 
 // Computes the axis-aligned bounding box for an instance using its collision sprite
@@ -38,6 +43,23 @@ static inline InstanceBBox Collision_computeBBox(Runner* runner, Instance* inst)
     if (spr == nullptr) {
         ZERO_STRUCT(ret);
         return ret;
+    }
+
+    // The bbox is a pure function of the exact key below. Sharing a bucket,
+    // including after pointer reuse, is safe whenever all inputs match.
+    uintptr_t bucket = ((uintptr_t) inst >> 4) ^ ((uintptr_t) inst >> 12);
+    CollisionBBoxCacheEntry* cache = &runner->collisionBBoxCache[bucket & (RUNNER_BBOX_CACHE_CAPACITY - 1)];
+    if (cache->bbox.valid &&
+        Collision_sameFloatBits(cache->x, inst->x) && Collision_sameFloatBits(cache->y, inst->y) &&
+        Collision_sameFloatBits(cache->xscale, inst->imageXscale) && Collision_sameFloatBits(cache->yscale, inst->imageYscale) &&
+        Collision_sameFloatBits(cache->angle, inst->imageAngle) &&
+        cache->marginLeft == spr->marginLeft && cache->marginRight == spr->marginRight &&
+        cache->marginTop == spr->marginTop && cache->marginBottom == spr->marginBottom &&
+        cache->originX == spr->originX && cache->originY == spr->originY &&
+        cache->width == spr->width && cache->height == spr->height &&
+        cache->bboxMode == spr->bboxMode &&
+        cache->compatibilityMode == runner->collisionCompatibilityMode) {
+        return cache->bbox;
     }
 
     GMLReal marginL = (spr->bboxMode == 1) ? 0.0 : (GMLReal) spr->marginLeft;
@@ -103,6 +125,22 @@ static inline InstanceBBox Collision_computeBBox(Runner* runner, Instance* inst)
     ret.top = top;
     ret.bottom = bottom;
     ret.valid = true;
+    cache->bbox = ret;
+    cache->x = inst->x;
+    cache->y = inst->y;
+    cache->xscale = inst->imageXscale;
+    cache->yscale = inst->imageYscale;
+    cache->angle = inst->imageAngle;
+    cache->marginLeft = spr->marginLeft;
+    cache->marginRight = spr->marginRight;
+    cache->marginTop = spr->marginTop;
+    cache->marginBottom = spr->marginBottom;
+    cache->originX = spr->originX;
+    cache->originY = spr->originY;
+    cache->width = spr->width;
+    cache->height = spr->height;
+    cache->bboxMode = spr->bboxMode;
+    cache->compatibilityMode = runner->collisionCompatibilityMode;
     return ret;
 }
 

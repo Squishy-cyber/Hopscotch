@@ -1,4 +1,5 @@
 #include "vm.h"
+#include "nativeScripts/native_scripts.h"
 #include "vm_builtins.h"
 #include "instance.h"
 #include "runner.h"
@@ -141,18 +142,12 @@ static int32_t instrJumpOffset(uint32_t instr) {
     return ((int32_t) (instr << 9)) >> 7;
 }
 
-static uint32_t extraDataSize(uint8_t type1) {
-    switch (type1) {
-        case GML_TYPE_DOUBLE: return 8;
-        case GML_TYPE_INT64:  return 8;
-        case GML_TYPE_FLOAT:  return 4;
-        case GML_TYPE_INT32:  return 4;
-        case GML_TYPE_BOOL:   return 4;
-        case GML_TYPE_VARIABLE: return 4;
-        case GML_TYPE_STRING: return 4;
-        case GML_TYPE_INT16:  return 0;
-        default:              return 0;
-    }
+/* Operand-size table adapted from misdaze / Project Sunshine Native,
+ * cinnamon-runner bc3d2840f75b87cf8ef78a6697e316cc69796687 (AGPL-3.0).
+ * Preserve the old zero-sized behavior for unknown/malformed type tags. */
+static inline uint32_t extraDataSize(uint8_t type1) {
+    static const uint8_t sizes[16]={8,4,4,8,4,4,4,0,0,0,0,0,0,0,0,0};
+    return type1<16?sizes[type1]:0;
 }
 
 // ===[ Reference Chain Resolution ]===
@@ -305,6 +300,11 @@ static GMLArray* VM_arraySetWithCoW(VMContext* ctx, RValue* slot, int32_t index,
     RValue_writeIntoSlotStealingOwnershipOrCopying(GMLArray_slot(arr, index), writeVal);
     return arr;
 }
+
+void VM_setArrayElement(VMContext* ctx,RValue* slot,int32_t index,RValue value) {
+    VM_arraySetWithCoW(ctx,slot,index,value);
+}
+
 
 // Creates a copy of "name"
 int32_t VM_getOrAllocateVarID(VMContext* ctx, const char* name) {
@@ -465,13 +465,20 @@ static uint32_t resolveLocalSlot(VMContext* ctx, int32_t varID) {
     }
 
     // BC13/BC14 and BC17+: allocate the slot dynamically because the data.win CANNOT be trusted to know how many localVars the script has
-    uint32_t slot = IntIntHashMap_getOrInsertSequential(ctx->currentCodeLocalsSlotMap, varID);
+    // Adapted from Project Sunshine Native's Cinnamon bc3d284: common local
+    // reads need only the inline lookup, avoiding the allocating insert path.
+    // Reject the empty sentinel before tryGet, just as the insert path does.
+    requireMessage(varID != INT_INT_HASHMAP_EMPTY_KEY, "IntIntHashMap_getOrInsertSequential: key -1 collides with the empty-slot sentinel");
+    uint32_t slot;
+    if (!IntIntHashMap_tryGet(ctx->currentCodeLocalsSlotMap, varID, &slot))
+        slot = IntIntHashMap_getOrInsertSequential(ctx->currentCodeLocalsSlotMap, varID);
 
     // Grow this frame's localVars window to cover `slot` whether the entry is pre-existing or freshly allocated.
     // Pre-existing entries can still be past ctx->localVarCount if a nested call to the same code extended the slot map while the outer frame was suspended (the outer frame's localVarCount is captured at call entry and doesn't follow later growth).
     if (slot >= ctx->localVarCount) {
         RValue* resizedLocalVars = (RValue *)safeCalloc(slot + 1, sizeof(RValue));
-        memcpy(resizedLocalVars, ctx->localVars, sizeof(RValue) * ctx->localVarCount);
+        if (ctx->localVarCount > 0)
+            memcpy(resizedLocalVars, ctx->localVars, sizeof(RValue) * ctx->localVarCount);
         free(ctx->localVars);
         ctx->localVars = resizedLocalVars;
         ctx->localVarCount = slot + 1;
@@ -1766,11 +1773,7 @@ static bool tryParseRealFromString(const char* str, GMLReal* out) {
     return true;
 }
 
-static void handleCmp(VMContext* ctx, uint32_t instr) {
-    uint8_t cmpKind = instrCmpKind(instr);
-    RValue b = stackPop(ctx);
-    RValue a = stackPop(ctx);
-
+bool VM_compareValues(RValue a,RValue b,uint8_t cmpKind) {
     bool result;
     if (a.type == RVALUE_UNDEFINED || b.type == RVALUE_UNDEFINED) {
         // Undefined is only == to undefined
@@ -1861,9 +1864,13 @@ static void handleCmp(VMContext* ctx, uint32_t instr) {
         }
     }
 
-    RValue_free(&a);
-    RValue_free(&b);
-    stackPush(ctx,RValue_makeBool(result));
+    return result;
+}
+
+static void handleCmp(VMContext* ctx,uint32_t instr) {
+    RValue b=stackPop(ctx),a=stackPop(ctx);
+    bool result=VM_compareValues(a,b,instrCmpKind(instr));
+    RValue_free(&a);RValue_free(&b);stackPush(ctx,RValue_makeBool(result));
 }
 
 // Converts a native byte count to RValue slot count by walking the stack backwards from a given position.
@@ -3026,7 +3033,25 @@ static RValue executeLoop(VMContext* ctx) {
             }
             case OP_PUSHGLB: {
                 uint32_t varRef = resolveVarOperand(extraData);
-                // TODO: Re-add fast-path here!
+                uint8_t varType = (uint8_t) ((varRef >> 24) & 0xF8);
+                if (varType == VARTYPE_NORMAL) {
+                    Variable* varDef = resolveVarDef(ctx, varRef);
+                    if (varDef->varID >= 0) {
+                        Instance* inst = ctx->globalScopeInstance;
+                        if (inst != nullptr) {
+                            RValue* slot = IntRValueHashMap_findSlot(&inst->selfVars, varDef->varID);
+                            if (slot != nullptr) {
+                                RValue val = *slot;
+                                val.ownsReference = false;
+                                stackPushTyped(ctx, val, GML_TYPE_VARIABLE);
+#ifdef ENABLE_VM_TRACING
+                                VM_checkIfVariableShouldBeTracedAndLog(ctx, "global", nullptr, varDef->name, val, false, -1, -1, "");
+#endif
+                                break;
+                            }
+                        }
+                    }
+                }
                 RValue val = resolveVariableRead(ctx, INSTANCE_GLOBAL, varRef);
                 stackPushTyped(ctx, val, GML_TYPE_VARIABLE);
                 break;
@@ -3465,6 +3490,20 @@ static void rewriteBytecode14To16(VMContext* ctx) {
 
 // ===[ Public API ]===
 
+/* Native dispatch/runtime adapted from Project Sunshine Native's Cinnamon
+ * runner, revision a5ca4ea57f7e01eb68a14882d61b07602eda8570 (AGPL-3.0).
+ * Keep the LF2000 VM's existing frame/ownership lifecycle and strict fallback. */
+static uint64_t nativeGenerationCounter;
+static uint64_t nativeCodeFingerprint(const DataWin* dw,int32_t index) {
+    const CodeEntry* code=&dw->code.entries[index];
+    if(!code->present || !dw->bytecodeBuffer || code->length<code->offset ||
+       code->bytecodeAbsoluteOffset<dw->bytecodeBufferBase)return 0;
+    const uint8_t* bytes=dw->bytecodeBuffer+(code->bytecodeAbsoluteOffset-dw->bytecodeBufferBase)+code->offset;
+    uint64_t hash=UINT64_C(14695981039346656037);
+    for(uint32_t n=code->length-code->offset;n;--n){hash^=*bytes++;hash*=UINT64_C(1099511628211);}
+    return hash;
+}
+
 VMContext* VM_create(DataWin* dataWin) {
 #ifdef PLATFORM_PS2
     // Place VMContext in scratchpad RAM
@@ -3475,6 +3514,11 @@ VMContext* VM_create(DataWin* dataWin) {
     VMContext* ctx = (VMContext *)safeCalloc(1, sizeof(VMContext));
 #endif
     ctx->dataWin = dataWin;
+    ctx->nativeGeneration=++nativeGenerationCounter;
+    ctx->nativeCodeFingerprints=(uint64_t*)safeCalloc(dataWin->code.count,sizeof(uint64_t));
+    ctx->nativeScriptsByCodeIndex=(NativeScriptFunc*)safeCalloc(dataWin->code.count,sizeof(NativeScriptFunc));
+    // Fingerprint immutable raw instructions before BC14/FUNC/VARI patching.
+    for(uint32_t i=0;i<dataWin->code.count;++i)ctx->nativeCodeFingerprints[i]=nativeCodeFingerprint(dataWin,(int32_t)i);
     ctx->stack.top = 0;
     ctx->selfId = -1;
     ctx->otherId = -1;
@@ -3644,6 +3688,9 @@ VMContext* VM_create(DataWin* dataWin) {
 }
 
 void VM_reset(VMContext* ctx) {
+    ctx->nativeGeneration=++nativeGenerationCounter;
+    ctx->registeredNativeScripts=false;ctx->nativeScriptCount=0;
+    if(ctx->nativeScriptsByCodeIndex)memset(ctx->nativeScriptsByCodeIndex,0,ctx->dataWin->code.count*sizeof(NativeScriptFunc));
     // Reset stack
     ctx->stack.top = 0;
 
@@ -3742,9 +3789,9 @@ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex) {
     setCurrentCodeLocalsSlotMap(ctx);
 
     uint32_t localsCount = computeLocalsCount(ctx, code);
-    RValue* localVars = (RValue *)safeCalloc(localsCount, sizeof(RValue));
-    ctx->localVars = localVars;
-    ctx->localVarCount = localsCount;
+    NativeScriptFunc nativeScript=VM_findNativeScript(ctx,codeIndex);
+    RValue* localVars=nativeScript==nullptr?(RValue*)safeCalloc(localsCount,sizeof(RValue)):nullptr;
+    ctx->localVars=localVars;ctx->localVarCount=localVars?localsCount:0;
 
     // Reset stack for top-level execution
     ctx->stack.top = 0;
@@ -3755,7 +3802,15 @@ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex) {
 #ifdef ENABLE_VM_GML_PROFILER
     Profiler_enter(ctx->profiler, code->name);
 #endif
-    RValue result = executeLoop(ctx);
+    RValue result=RValue_makeUndefined();
+    bool handledNatively=nativeScript!=nullptr && nativeScript(ctx,&result);
+    if(!handledNatively) {
+        RValue_free(&result); // a declining handler must not retain a tentative result
+        if(ctx->localVars==nullptr && localsCount>0) {
+            ctx->localVars=(RValue*)safeCalloc(localsCount,sizeof(RValue));ctx->localVarCount=localsCount;
+        }
+        result=executeLoop(ctx);
+    }
 #ifdef ENABLE_VM_GML_PROFILER
     Profiler_exit(ctx->profiler);
 #endif
@@ -3763,6 +3818,8 @@ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex) {
     requireMessage(ctx->savearefBalance == 0, "SAVEAREF/RESTOREAREF imbalance at end of VM_executeCode (unpaired SAVEAREF)");
     ctx->savearefBalance = savedSavearefBalance;
 
+    // Native results may borrow a local/argument; strengthen before cleanup.
+    result=RValue_stealOwnershipOrCopy(result);
     // Free locals (decRefs owned arrays, frees owned strings)
     repeat(ctx->localVarCount, i) {
         RValue_free(&ctx->localVars[i]);
@@ -3814,9 +3871,9 @@ RValue VM_callCodeIndex(VMContext* ctx, int32_t codeIndex, RValue* args, int32_t
     setCurrentCodeLocalsSlotMap(ctx);
 
     uint32_t localsCount = computeLocalsCount(ctx, code);
-    RValue* localVars = (RValue *)safeCalloc(localsCount, sizeof(RValue));
-    ctx->localVars = localVars;
-    ctx->localVarCount = localsCount;
+    NativeScriptFunc nativeScript=VM_findNativeScript(ctx,codeIndex);
+    RValue* localVars=nativeScript==nullptr?(RValue*)safeCalloc(localsCount,sizeof(RValue)):nullptr;
+    ctx->localVars=localVars;ctx->localVarCount=localVars?localsCount:0;
 
     // Store arguments in scriptArgs (mirrors GMS 1.4's global argument stack).
     // Callee takes an INDEPENDENT reference for strings (strdup) and arrays (incRef) so
@@ -3838,7 +3895,15 @@ RValue VM_callCodeIndex(VMContext* ctx, int32_t codeIndex, RValue* args, int32_t
 #ifdef ENABLE_VM_GML_PROFILER
     Profiler_enter(ctx->profiler, code->name);
 #endif
-    RValue result = executeLoop(ctx);
+    RValue result=RValue_makeUndefined();
+    bool handledNatively=nativeScript!=nullptr && nativeScript(ctx,&result);
+    if(!handledNatively) {
+        RValue_free(&result); // a declining handler must not retain a tentative result
+        if(ctx->localVars==nullptr && localsCount>0) {
+            ctx->localVars=(RValue*)safeCalloc(localsCount,sizeof(RValue));ctx->localVarCount=localsCount;
+        }
+        result=executeLoop(ctx);
+    }
 #ifdef ENABLE_VM_GML_PROFILER
     Profiler_exit(ctx->profiler);
 #endif
@@ -4470,12 +4535,32 @@ BuiltinFunc VM_findBuiltin(VMContext* ctx, const char* name) {
     return ctx->builtinMap[idx].value;
 }
 
+bool VM_registerNativeScript(VMContext* ctx,const char* codeName,NativeScriptFunc func) {
+    if(!ctx || !codeName || !func || !ctx->nativeScriptsByCodeIndex)return false;
+    ptrdiff_t item=shgeti(ctx->codeIndexByName,(char*)codeName);if(item<0)return false;
+    int32_t index=ctx->codeIndexByName[item].value;
+    if(index<0 || (uint32_t)index>=ctx->dataWin->code.count || ctx->nativeScriptsByCodeIndex[index] ||
+       !NativeScripts_codeCompatible(ctx,index))return false;
+    ctx->nativeScriptsByCodeIndex[index]=func;++ctx->nativeScriptCount;return true;
+}
+NativeScriptFunc VM_findNativeScript(const VMContext* ctx,int32_t codeIndex) {
+    if(!ctx || !ctx->nativeScriptsByCodeIndex || codeIndex<0 || (uint32_t)codeIndex>=ctx->dataWin->code.count)return nullptr;
+    return ctx->nativeScriptsByCodeIndex[codeIndex];
+}
+void VM_registerNativeScripts(VMContext* ctx) {
+    if(!ctx || !ctx->runner || ctx->registeredNativeScripts)return;
+    ctx->registeredNativeScripts=true;NativeScripts_registerAll(ctx);
+    logInfo("NATIVE: guarded scripts=%u\n",ctx->nativeScriptCount);
+}
+
 void VM_free(VMContext* ctx) {
     if (ctx == nullptr) return;
 
     // Reset mutable runtime state
     VM_reset(ctx);
 
+    free(ctx->nativeScriptsByCodeIndex);ctx->nativeScriptsByCodeIndex=nullptr;
+    free(ctx->nativeCodeFingerprints);ctx->nativeCodeFingerprints=nullptr;
     // Free profiler (no-op if never enabled)
     Profiler_destroy(ctx->profiler);
     ctx->profiler = nullptr;

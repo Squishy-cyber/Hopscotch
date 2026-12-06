@@ -1,4 +1,6 @@
+#define BS_LOG_IMPLEMENTATION
 #include "log.h"
+#include <stdlib.h>
 
 #include <stdio.h>
 #include <stdbool.h>
@@ -10,6 +12,15 @@
 
 // In the platform main.c
 void platformLog(const logType type, const char *format, va_list va);
+
+bool logIsQuiet(void) {
+    static int quiet = -1;
+    if (quiet < 0) {
+        const char* value = getenv("BUTTERSCOTCH_QUIET");
+        quiet = value && *value && *value != '0';
+    }
+    return quiet != 0;
+}
 
 // Example impl:
 // void platformLog(const logType type, const char *format, va_list va) {
@@ -34,6 +45,7 @@ void platformLog(const logType type, const char *format, va_list va);
 // }
 
 void logInfo(const char* fmt, ...) {
+    if (logIsQuiet()) return;
 	va_list va;
 
 	va_start(va, fmt);
@@ -42,10 +54,12 @@ void logInfo(const char* fmt, ...) {
 }
 
 void vLogInfo(const char* fmt, va_list va) {
+    if (logIsQuiet()) return;
 	platformLog(LOG_TYPE_NORMAL, fmt, va);
 }
 
 void logWarn(const char* fmt, ...) {
+    if (logIsQuiet()) return;
 	va_list va;
 
 	va_start(va, fmt);
@@ -54,6 +68,7 @@ void logWarn(const char* fmt, ...) {
 }
 
 void vLogWarn(const char* fmt, va_list va) {
+    if (logIsQuiet()) return;
 	platformLog(LOG_TYPE_WARNING, fmt, va);
 }
 
@@ -71,6 +86,7 @@ void vLogError(const char* fmt, va_list va) {
 }
 
 void logDebug(const char* fmt, ...) {
+    if (logIsQuiet()) return;
 	va_list va;
 
 	va_start(va, fmt);
@@ -79,5 +95,6 @@ void logDebug(const char* fmt, ...) {
 }
 
 void vLogDebug(const char* fmt, va_list va) {
+    if (logIsQuiet()) return;
 	platformLog(LOG_TYPE_DEBUG, fmt, va);
 }

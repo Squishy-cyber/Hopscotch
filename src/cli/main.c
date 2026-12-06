@@ -116,6 +116,7 @@ static void printUsage(const char *argv0) {
         "    --eager-room <rooms>                   - When --lazy-rooms is set, keep these rooms always in memory\n"
         "    --os-type <os>                         - Set the reported OS type\n"
         "    --window-size <dimentions>             - Set a custom window size\n"
+        "    --render-size <dimensions>             - Lock the internal render size (WxH)\n"
         "    --widescreen-hack <aspect ratio>       - Set a custom aspect ratio\n"
         "    --profile-gml-scripts                  - Log which GML scripts are the heaviest in terms of time and executed instructions\n"
         "    --save-folder <directory>              - Set the directory will save files will be stored\n"
@@ -186,6 +187,7 @@ static void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) 
         {"eager-room", required_argument, nullptr, 'G'},
         {"os-type", required_argument, nullptr, 'O'},
         {"window-size", required_argument, nullptr, 'w'},
+        {"render-size", required_argument, nullptr, 1001},
         {"widescreen-hack", optional_argument, nullptr, 1000},
         {"profile-gml-scripts", required_argument, nullptr, 'q'},
         {"save-folder", required_argument, nullptr, 'B'},
@@ -480,6 +482,16 @@ static void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) 
                 }
                 args->windowWidth = w;
                 args->windowHeight = h;
+                break;
+            }
+            case 1001: {
+                int32_t w = 0, h = 0;
+                if (sscanf(optarg, "%dx%d", &w, &h) != 2 || 0 >= w || 0 >= h) {
+                    logError("Invalid --render-size value '%s' (expected WxH, e.g. 320x240)\n", optarg);
+                    exit(1);
+                }
+                args->renderWidth = w;
+                args->renderHeight = h;
                 break;
             }
             case 999: {

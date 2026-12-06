@@ -2984,11 +2984,14 @@ DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
         }
     }
 
-    // If lazy-loading rooms, keep the file handle open for DataWin_loadRoomPayload, otherwise close it now
+    // Keep the source file available for deferred room/audio reads and for
+    // reloading TXTR pages after the GLES texture cache evicts them. TXTR
+    // payloads may have been parsed eagerly, but the renderer can discard
+    // their CPU blobs after upload to stay within the shared-memory budget.
     dw->lazyLoadRooms = options.lazyLoadRooms;
     dw->lazyLoadTextures = options.lazyLoadTextures;
     dw->lazyLoadAudio = options.lazyLoadAudio;
-    if (options.lazyLoadRooms || options.lazyLoadTextures || options.lazyLoadAudio) {
+    if (options.lazyLoadRooms || options.lazyLoadTextures || options.lazyLoadAudio || options.parseTxtr) {
         dw->lazyLoadFile = file;
         dw->fileSize = (size_t) fileSize;
     } else {

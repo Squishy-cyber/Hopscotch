@@ -1,4 +1,6 @@
 #include "vm_builtins.h"
+#include "video_player.h"
+#include "performance.h"
 #include "binary_utils.h"
 #include "gml_array.h"
 #include "instance.h"
@@ -1831,6 +1833,14 @@ void VMBuiltins_setVariable(VMContext* ctx, Instance* inst, int16_t builtinVarId
 
 // ===[ BUILTIN FUNCTION IMPLEMENTATIONS ]===
 
+/* Read-only synchronous builtin arguments stay alive for the whole call.
+ * Borrow existing strings; retain ownership for converted non-string values. */
+static PreprocessedText builtinReadString(RValue value) {
+    if (value.type == RVALUE_STRING)
+        return (PreprocessedText){value.string != nullptr ? value.string : "", false};
+    return (PreprocessedText){RValue_toString(value), true};
+}
+
 static RValue builtin_show_debug_message(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
     if (1 > argCount) {
         logWarn("[show_debug_message] Expected at least 1 argument\n");
@@ -2233,27 +2243,25 @@ static RValue builtin_string_copy(MAYBE_UNUSED VMContext* ctx, RValue* args, int
         return RValue_makeOwnedString(safeStrdup(""));
     }
 
-    char* str = RValue_toString(args[0]);
+    PreprocessedText strInput = builtinReadString(args[0]);
+    const char* str = strInput.text;
     int32_t pos = RValue_toInt32(args[1]) - 1; // GMS is 1-based
-    int32_t strLen = (int32_t) strlen(str);
 
     if (0 > pos) pos = 0;
 
-    int32_t byteStart = TextUtils_utf8AdvanceCodepoints(str, strLen, pos);
-    if (byteStart >= strLen) {
-        free(str);
+    const char* start = TextUtils_utf8SkipCString(str, pos);
+    if (*start == '\0') {
+        PreprocessedText_free(strInput);
         return RValue_makeOwnedString(safeStrdup(""));
     }
 
-    int32_t byteEnd = byteStart + TextUtils_utf8AdvanceCodepoints(str + byteStart, strLen - byteStart, len);
-    if (byteEnd > strLen) byteEnd = strLen;
-
-    int32_t nbytes = byteEnd - byteStart;
+    const char* end = TextUtils_utf8SkipCString(start, len);
+    size_t nbytes = (size_t)(end - start);
     char* result = (char *)safeMalloc(nbytes + 1);
-    memcpy(result, str + byteStart, (size_t) nbytes);
+    memcpy(result, start, nbytes);
     result[nbytes] = '\0';
 
-    free(str);
+    PreprocessedText_free(strInput);
 
     return RValue_makeOwnedString(result);
 }
@@ -2287,78 +2295,96 @@ static RValue builtin_string_format(MAYBE_UNUSED VMContext* ctx, RValue* args, i
 
 static RValue builtin_string_repeat(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
     if (2 > argCount) return RValue_makeOwnedString(safeStrdup(""));
-    char* str = RValue_toString(args[0]);
+    PreprocessedText strInput = builtinReadString(args[0]);
+    const char* str = strInput.text;
     int32_t count = RValue_toInt32(args[1]);
     if (0 >= count || str[0] == '\0') {
-        free(str);
+        PreprocessedText_free(strInput);
         return RValue_makeOwnedString(safeStrdup(""));
     }
 
     size_t strLen = strlen(str);
     size_t totalLen = strLen * (size_t) count;
     char* result = (char *)safeMalloc(totalLen + 1);
-    repeat(count, i) {
-        memcpy(result + i * strLen, str, strLen);
+    memcpy(result, str, strLen);
+    for (size_t filled = strLen; filled < totalLen;) {
+        size_t chunk = totalLen - filled;
+        if (chunk > filled) chunk = filled;
+        // The source never overlaps the appended destination. Grow an already
+        // correct repeated prefix instead of issuing one memcpy per repeat.
+        memcpy(result + filled, result, chunk);
+        filled += chunk;
     }
     result[totalLen] = '\0';
-    free(str);
+    PreprocessedText_free(strInput);
     return RValue_makeOwnedString(result);
 }
 
 static RValue builtin_string_count(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
     if (2 > argCount) return RValue_makeInt32(0);
-    char* substr = RValue_toString(args[0]);
-    char* str = RValue_toString(args[1]);
+    PreprocessedText substrInput = builtinReadString(args[0]);
+    const char* substr = substrInput.text;
+    PreprocessedText strInput = builtinReadString(args[1]);
+    const char* str = strInput.text;
     size_t strLen = strlen(str);
     size_t substrLen = strlen(substr);
     int32_t count = 0;
 
     if (substrLen > strLen) {
-        free(substr);
-        free(str);
+        PreprocessedText_free(substrInput);
+        PreprocessedText_free(strInput);
         return RValue_makeInt32(0);
     }
 
-    repeat(strLen, i) {
-        if (strncmp(str + i, substr, substrLen) == 0)
-            count++;
+    if (substrLen == 0) {
+        // Preserve the existing empty-needle result (one match per byte).
+        count = (int32_t)strLen;
+    } else {
+        size_t last = strLen - substrLen;
+        for (size_t i = 0; i <= last; ++i) {
+            if (str[i] == substr[0] && memcmp(str + i, substr, substrLen) == 0) ++count;
+        }
     }
 
-    free(substr);
-    free(str);
+    PreprocessedText_free(substrInput);
+    PreprocessedText_free(strInput);
     return RValue_makeInt32(count);
 }
 
 // Source - https://stackoverflow.com/a/15515276
 static RValue builtin_string_starts_with(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
     if (2 > argCount) return RValue_makeBool(false);
-    char* str = RValue_toString(args[0]);
-	char* substr = RValue_toString(args[1]);
+    PreprocessedText strInput = builtinReadString(args[0]);
+    const char* str = strInput.text;
+	PreprocessedText substrInput = builtinReadString(args[1]);
+    const char* substr = substrInput.text;
 
     bool ret = strcmp(str, substr) == 0;
 
-    free(substr);
-    free(str);
+    PreprocessedText_free(substrInput);
+    PreprocessedText_free(strInput);
     return RValue_makeBool(ret);
 }
 
 // Source - https://stackoverflow.com/a/744822
 static RValue builtin_string_ends_with(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
     if (2 > argCount) return RValue_makeBool(false);
-    char* str = RValue_toString(args[0]);
-	char* substr = RValue_toString(args[1]);
+    PreprocessedText strInput = builtinReadString(args[0]);
+    const char* str = strInput.text;
+	PreprocessedText substrInput = builtinReadString(args[1]);
+    const char* substr = substrInput.text;
 
 	size_t strLen = strlen(str);
 	size_t substrLen = strlen(substr);
 	if (substrLen > strLen) {
-		free(substr);
-		free(str);
+		PreprocessedText_free(substrInput);
+		PreprocessedText_free(strInput);
 		return RValue_makeBool(false);
 	}
     bool ret = (memcmp(str + strLen - substrLen, substr, substrLen) == 0);
 
-    free(substr);
-    free(str);
+    PreprocessedText_free(substrInput);
+    PreprocessedText_free(strInput);
     return RValue_makeBool(ret);
 }
 
@@ -2372,30 +2398,55 @@ static RValue builtin_ord(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t arg
     return RValue_makeReal((GMLReal) cp);
 }
 
+/* Single-byte text results are immutable and live for the process lifetime.
+ * Returning a borrowed value avoids transient character allocations while the
+ * existing RValue assignment/copy rules still own mutable string storage. */
+static const char builtinAsciiResults[128][2]={
+    {0,0},{1,0},{2,0},{3,0},{4,0},{5,0},{6,0},{7,0},
+    {8,0},{9,0},{10,0},{11,0},{12,0},{13,0},{14,0},{15,0},
+    {16,0},{17,0},{18,0},{19,0},{20,0},{21,0},{22,0},{23,0},
+    {24,0},{25,0},{26,0},{27,0},{28,0},{29,0},{30,0},{31,0},
+    {32,0},{33,0},{34,0},{35,0},{36,0},{37,0},{38,0},{39,0},
+    {40,0},{41,0},{42,0},{43,0},{44,0},{45,0},{46,0},{47,0},
+    {48,0},{49,0},{50,0},{51,0},{52,0},{53,0},{54,0},{55,0},
+    {56,0},{57,0},{58,0},{59,0},{60,0},{61,0},{62,0},{63,0},
+    {64,0},{65,0},{66,0},{67,0},{68,0},{69,0},{70,0},{71,0},
+    {72,0},{73,0},{74,0},{75,0},{76,0},{77,0},{78,0},{79,0},
+    {80,0},{81,0},{82,0},{83,0},{84,0},{85,0},{86,0},{87,0},
+    {88,0},{89,0},{90,0},{91,0},{92,0},{93,0},{94,0},{95,0},
+    {96,0},{97,0},{98,0},{99,0},{100,0},{101,0},{102,0},{103,0},
+    {104,0},{105,0},{106,0},{107,0},{108,0},{109,0},{110,0},{111,0},
+    {112,0},{113,0},{114,0},{115,0},{116,0},{117,0},{118,0},{119,0},
+    {120,0},{121,0},{122,0},{123,0},{124,0},{125,0},{126,0},{127,0},
+};
+
 static RValue builtin_chr(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
-    if (1 > argCount) return RValue_makeOwnedString(safeStrdup(""));
+    if (1 > argCount) return RValue_makeString(builtinAsciiResults[0]);
     uint32_t cp = (uint32_t) RValue_toInt32(args[0]);
+    if(cp<128)return RValue_makeString(builtinAsciiResults[cp]);
     char buf[5];
     int32_t n = TextUtils_utf8EncodeCodepoint(cp, buf);
-    if (0 >= n) return RValue_makeOwnedString(safeStrdup(""));
+    if (0 >= n) return RValue_makeString(builtinAsciiResults[0]);
     buf[n] = '\0';
     return RValue_makeOwnedString(safeStrdup(buf));
 }
 
 static RValue builtin_string_pos(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
     if (2 > argCount) return RValue_makeReal(0.0);
-    char* needle = RValue_toString(args[0]);
-    char* haystack = RValue_toString(args[1]);
+    PreprocessedText needleInput = builtinReadString(args[0]);
+    const char* needle = needleInput.text;
+    PreprocessedText haystackInput = builtinReadString(args[1]);
+    const char* haystack = haystackInput.text;
     char* found = strstr(haystack, needle);
     if (found == nullptr) {
-        free(haystack);
-        free(needle);
+        PreprocessedText_free(haystackInput);
+        PreprocessedText_free(needleInput);
         return RValue_makeReal(0.0);
     }
     int32_t byteIndex = (int32_t) (found - haystack);
     int32_t charIndex = TextUtils_utf8CodepointCount(haystack, byteIndex) + 1; // 1-based codepoint index
-    free(haystack);
-    free(needle);
+    PreprocessedText_free(haystackInput);
+    PreprocessedText_free(needleInput);
     return RValue_makeReal((GMLReal) charIndex);
 }
 
@@ -2464,47 +2515,44 @@ static RValue builtin_string_split(MAYBE_UNUSED VMContext* ctx, RValue* args, in
 }
 
 static RValue builtin_string_char_at(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
-    if (2 > argCount) return RValue_makeOwnedString(safeStrdup(""));
-    char* str = RValue_toString(args[0]);
+    if (2 > argCount) return RValue_makeString(builtinAsciiResults[0]);
+    PreprocessedText strInput = builtinReadString(args[0]);
+    const char* str = strInput.text;
     int32_t pos = RValue_toInt32(args[1]) - 1; // 1-based
-    int32_t strLen = (int32_t) strlen(str);
-    if (0 > pos || pos >= strLen) {
-        free(str);
-        return RValue_makeOwnedString(safeStrdup(""));
+    if (0 > pos) {
+        PreprocessedText_free(strInput);
+        return RValue_makeString(builtinAsciiResults[0]);
     }
-    int32_t byteStart = TextUtils_utf8AdvanceCodepoints(str, strLen, pos);
-    if (byteStart >= strLen) {
-        free(str);
-        return RValue_makeOwnedString(safeStrdup(""));
+    const char* start = TextUtils_utf8SkipCString(str, pos);
+    if (*start == '\0') {
+        PreprocessedText_free(strInput);
+        return RValue_makeString(builtinAsciiResults[0]);
     }
-    int32_t byteNext = byteStart;
-    TextUtils_decodeUtf8(str, strLen, &byteNext);
-    int32_t nbytes = byteNext - byteStart;
+    unsigned char ascii=(unsigned char)*start;
+    if(ascii<128){PreprocessedText_free(strInput);return RValue_makeString(builtinAsciiResults[ascii]);}
+    int32_t nbytes = 0;
+    TextUtils_decodeUtf8(start, TextUtils_utf8HeadBytes(start), &nbytes);
     char* out = (char *)safeMalloc(nbytes + 1);
-    memcpy(out, str + byteStart, (size_t) nbytes);
+    memcpy(out, start, (size_t) nbytes);
     out[nbytes] = '\0';
-    free(str);
+    PreprocessedText_free(strInput);
     return RValue_makeOwnedString(out);
 }
 
 static RValue builtin_string_ord_at(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
     if (2 > argCount) return RValue_makeReal(-1.0);
-    char* str = RValue_toString(args[0]);
+    PreprocessedText strInput = builtinReadString(args[0]);
+    const char* str = strInput.text;
     int32_t pos = RValue_toInt32(args[1]) - 1; // 1-based
-    int32_t strLen = (int32_t) strlen(str);
-    if (strLen == 0) {
-        free(str);
-        return RValue_makeReal(-1.0);
-    }
     if (0 > pos) pos = 0; // native clamps negative indices to the first character
-    int32_t byteStart = TextUtils_utf8AdvanceCodepoints(str, strLen, pos);
-    if (byteStart >= strLen) {
-        free(str);
+    const char* start = TextUtils_utf8SkipCString(str, pos);
+    if (*start == '\0') {
+        PreprocessedText_free(strInput);
         return RValue_makeReal(-1.0);
     }
-    int32_t offset = byteStart;
-    uint16_t codepoint = TextUtils_decodeUtf8(str, strLen, &offset);
-    free(str);
+    int32_t offset = 0;
+    uint16_t codepoint = TextUtils_decodeUtf8(start, TextUtils_utf8HeadBytes(start), &offset);
+    PreprocessedText_free(strInput);
     return RValue_makeReal((GMLReal) codepoint);
 }
 
@@ -2536,8 +2584,10 @@ static RValue builtin_string_delete(MAYBE_UNUSED VMContext* ctx, RValue* args, i
 
 static RValue builtin_string_insert(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
     if (3 > argCount) return RValue_makeOwnedString(safeStrdup(""));
-    char* substr = RValue_toString(args[0]);
-    char* str = RValue_toString(args[1]);
+    PreprocessedText substrInput = builtinReadString(args[0]);
+    const char* substr = substrInput.text;
+    PreprocessedText strInput = builtinReadString(args[1]);
+    const char* str = strInput.text;
     int32_t pos = RValue_toInt32(args[2]) - 1; // 1-based
     int32_t strLen = (int32_t) strlen(str);
     int32_t subLen = (int32_t) strlen(substr);
@@ -2552,8 +2602,8 @@ static RValue builtin_string_insert(MAYBE_UNUSED VMContext* ctx, RValue* args, i
     memcpy(result + bytePos + subLen, str + bytePos, (size_t) (strLen - bytePos));
     result[strLen + subLen] = '\0';
 
-    free(substr);
-    free(str);
+    PreprocessedText_free(substrInput);
+    PreprocessedText_free(strInput);
 
     return RValue_makeOwnedString(result);
 }
@@ -10101,18 +10151,32 @@ static RValue builtin_draw_set_valign(VMContext* ctx, RValue* args, MAYBE_UNUSED
     return RValue_makeUndefined();
 }
 
+/* Render callbacks consume text synchronously. String arguments remain live
+ * until the builtin returns, so only non-string conversions need ownership. */
+static PreprocessedText drawTextStringArgument(RValue value) {
+    if (value.type == RVALUE_STRING) {
+        PreprocessedText result = {value.string != nullptr ? value.string : "", false};
+        if (bsProfileEnabled) ++bsProfile.textStringBorrows;
+        return result;
+    }
+    PreprocessedText result = {RValue_toString(value), true};
+    if (bsProfileEnabled) ++bsProfile.textStringCopies;
+    return result;
+}
+
 static RValue builtin_draw_text(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
     Runner* runner = ctx->runner;
     if (runner->renderer == nullptr) return RValue_makeUndefined();
 
     float x = (float) RValue_toReal(args[0]);
     float y = (float) RValue_toReal(args[1]);
-    char* str = RValue_toString(args[2]);
+    PreprocessedText inputText = drawTextStringArgument(args[2]);
+    const char* str = inputText.text;
 
     PreprocessedText processedText = TextUtils_preprocessGmlTextIfNeeded(runner, str);
     runner->renderer->vtable->drawText(runner->renderer, processedText.text, x, y, 1.0f, 1.0f, 0.0f, -1.0f);
     PreprocessedText_free(processedText);
-    free(str);
+    PreprocessedText_free(inputText);
     return RValue_makeUndefined();
 }
 
@@ -10122,7 +10186,8 @@ static RValue builtin_draw_text_transformed(VMContext* ctx, RValue* args, MAYBE_
 
     float x = (float) RValue_toReal(args[0]);
     float y = (float) RValue_toReal(args[1]);
-    char* str = RValue_toString(args[2]);
+    PreprocessedText inputText = drawTextStringArgument(args[2]);
+    const char* str = inputText.text;
     float xscale = (float) RValue_toReal(args[3]);
     float yscale = (float) RValue_toReal(args[4]);
     float angle = (float) RValue_toReal(args[5]);
@@ -10130,7 +10195,7 @@ static RValue builtin_draw_text_transformed(VMContext* ctx, RValue* args, MAYBE_
     PreprocessedText processedText = TextUtils_preprocessGmlTextIfNeeded(runner, str);
     runner->renderer->vtable->drawText(runner->renderer, processedText.text, x, y, xscale, yscale, angle, -1.0f);
     PreprocessedText_free(processedText);
-    free(str);
+    PreprocessedText_free(inputText);
     return RValue_makeUndefined();
 }
 
@@ -10164,12 +10229,13 @@ static RValue builtin_draw_text_ext(VMContext* ctx, RValue* args, MAYBE_UNUSED i
 
     float x = (float) RValue_toReal(args[0]);
     float y = (float) RValue_toReal(args[1]);
-    char* str = RValue_toString(args[2]);
+    PreprocessedText inputText = drawTextStringArgument(args[2]);
+    const char* str = inputText.text;
     int32_t separation = RValue_toInt32(args[3]);
     int32_t width = RValue_toInt32(args[4]);
 
     drawTextExtCommon(runner, str, x, y, 1.0f, 1.0f, 0.0f, separation, width);
-    free(str);
+    PreprocessedText_free(inputText);
     return RValue_makeUndefined();
 }
 
@@ -10179,7 +10245,8 @@ static RValue builtin_draw_text_ext_transformed(VMContext* ctx, RValue* args, MA
 
     float x = (float) RValue_toReal(args[0]);
     float y = (float) RValue_toReal(args[1]);
-    char* str = RValue_toString(args[2]);
+    PreprocessedText inputText = drawTextStringArgument(args[2]);
+    const char* str = inputText.text;
     int32_t separation = RValue_toInt32(args[3]);
     int32_t width = RValue_toInt32(args[4]);
     float xscale = (float) RValue_toReal(args[5]);
@@ -10187,7 +10254,7 @@ static RValue builtin_draw_text_ext_transformed(VMContext* ctx, RValue* args, MA
     float angle = (float) RValue_toReal(args[7]);
 
     drawTextExtCommon(runner, str, x, y, xscale, yscale, angle, separation, width);
-    free(str);
+    PreprocessedText_free(inputText);
     return RValue_makeUndefined();
 }
 
@@ -10197,7 +10264,8 @@ static RValue builtin_draw_text_color(VMContext* ctx, RValue* args, MAYBE_UNUSED
 
     float x = (float) RValue_toReal(args[0]);
     float y = (float) RValue_toReal(args[1]);
-    char* str = RValue_toString(args[2]);
+    PreprocessedText inputText = drawTextStringArgument(args[2]);
+    const char* str = inputText.text;
     int32_t c1 = (int32_t) RValue_toColour(args[3]);
     int32_t c2 = (int32_t) RValue_toColour(args[4]);
     int32_t c3 = (int32_t) RValue_toColour(args[5]);
@@ -10207,7 +10275,7 @@ static RValue builtin_draw_text_color(VMContext* ctx, RValue* args, MAYBE_UNUSED
     PreprocessedText processedText = TextUtils_preprocessGmlTextIfNeeded(runner, str);
     runner->renderer->vtable->drawTextColor(runner->renderer, processedText.text, x, y, 1.0f, 1.0f, 0.0f, c1, c2, c3, c4, alpha, -1.0f);
     PreprocessedText_free(processedText);
-    free(str);
+    PreprocessedText_free(inputText);
     return RValue_makeUndefined();
 }
 
@@ -10217,7 +10285,8 @@ static RValue builtin_draw_text_color_transformed(VMContext* ctx, RValue* args, 
 
     float x = (float) RValue_toReal(args[0]);
     float y = (float) RValue_toReal(args[1]);
-    char* str = RValue_toString(args[2]);
+    PreprocessedText inputText = drawTextStringArgument(args[2]);
+    const char* str = inputText.text;
     float xscale = (float) RValue_toReal(args[3]);
     float yscale = (float) RValue_toReal(args[4]);
     float angle = (float) RValue_toReal(args[5]);
@@ -10230,7 +10299,7 @@ static RValue builtin_draw_text_color_transformed(VMContext* ctx, RValue* args, 
     PreprocessedText processedText = TextUtils_preprocessGmlTextIfNeeded(runner, str);
     runner->renderer->vtable->drawTextColor(runner->renderer, processedText.text, x, y, xscale, yscale, angle, c1, c2, c3, c4, alpha, -1.0f);
     PreprocessedText_free(processedText);
-    free(str);
+    PreprocessedText_free(inputText);
     return RValue_makeUndefined();
 }
 
@@ -10253,7 +10322,8 @@ static RValue builtin_draw_text_color_ext(VMContext* ctx, RValue* args, MAYBE_UN
 
     float x = (float) RValue_toReal(args[0]);
     float y = (float) RValue_toReal(args[1]);
-    char* str = RValue_toString(args[2]);
+    PreprocessedText inputText = drawTextStringArgument(args[2]);
+    const char* str = inputText.text;
     int32_t separation = RValue_toInt32(args[3]);
     int32_t width = RValue_toInt32(args[4]);
     int32_t c1 = (int32_t) RValue_toColour(args[5]);
@@ -10263,7 +10333,7 @@ static RValue builtin_draw_text_color_ext(VMContext* ctx, RValue* args, MAYBE_UN
     float alpha = (float) RValue_toReal(args[9]);
 
     drawTextColorExtCommon(runner, str, x, y, 1.0f, 1.0f, 0.0f, separation, width, c1, c2, c3, c4, alpha);
-    free(str);
+    PreprocessedText_free(inputText);
     return RValue_makeUndefined();
 }
 
@@ -10273,7 +10343,8 @@ static RValue builtin_draw_text_color_ext_transformed(VMContext* ctx, RValue* ar
 
     float x = (float) RValue_toReal(args[0]);
     float y = (float) RValue_toReal(args[1]);
-    char* str = RValue_toString(args[2]);
+    PreprocessedText inputText = drawTextStringArgument(args[2]);
+    const char* str = inputText.text;
     int32_t separation = RValue_toInt32(args[3]);
     int32_t width = RValue_toInt32(args[4]);
     float xscale = (float) RValue_toReal(args[5]);
@@ -10286,7 +10357,7 @@ static RValue builtin_draw_text_color_ext_transformed(VMContext* ctx, RValue* ar
     float alpha = (float) RValue_toReal(args[12]);
 
     drawTextColorExtCommon(runner, str, x, y, xscale, yscale, angle, separation, width, c1, c2, c3, c4, alpha);
-    free(str);
+    PreprocessedText_free(inputText);
     return RValue_makeUndefined();
 }
 
@@ -10859,6 +10930,9 @@ static RValue builtin_surface_resize(VMContext* ctx, RValue* args, MAYBE_UNUSED 
 
     // For the application_surface, the runner is the source of truth for the requested dimensions.
     if (surfaceId == runner->applicationSurfaceId) {
+        if(runner->fixedRenderWidth>0 && runner->fixedRenderHeight>0) {
+            w=runner->fixedRenderWidth;h=runner->fixedRenderHeight;
+        }
         if (w > 0) runner->applicationWidth = w;
         if (h > 0) runner->applicationHeight = h;
     }
@@ -11259,7 +11333,8 @@ static RValue builtin_string_width(VMContext* ctx, RValue* args, int32_t argCoun
     if (0 > fontIndex || renderer->dataWin->font.count <= (uint32_t) fontIndex) return RValue_makeReal(0.0);
 
     Font* font = &renderer->dataWin->font.fonts[fontIndex];
-    char* str = RValue_toString(args[0]);
+    PreprocessedText strInput = builtinReadString(args[0]);
+    const char* str = strInput.text;
 
     PreprocessedText processed = TextUtils_preprocessGmlTextIfNeeded(runner, str);
     int32_t textLen = (int32_t) strlen(processed.text);
@@ -11285,7 +11360,7 @@ static RValue builtin_string_width(VMContext* ctx, RValue* args, int32_t argCoun
     }
 
     PreprocessedText_free(processed);
-    free(str);
+    PreprocessedText_free(strInput);
     return RValue_makeReal((GMLReal) (maxWidth * font->scaleX));
 }
 
@@ -11297,13 +11372,14 @@ static RValue builtin_string_height(VMContext* ctx, RValue* args, int32_t argCou
     if (0 > fontIndex || renderer->dataWin->font.count <= (uint32_t) fontIndex) return RValue_makeReal(0.0);
 
     Font* font = &renderer->dataWin->font.fonts[fontIndex];
-    char* str = RValue_toString(args[0]);
+    PreprocessedText strInput = builtinReadString(args[0]);
+    const char* str = strInput.text;
 
     PreprocessedText processed = TextUtils_preprocessGmlTextIfNeeded(runner, str);
     int32_t textLen = (int32_t) strlen(processed.text);
     int32_t lineCount = TextUtils_countLines(processed.text, textLen);
     PreprocessedText_free(processed);
-    free(str);
+    PreprocessedText_free(strInput);
 
     // Match HTML5 runner: string_height = lines * TextHeight('M') = lines * max_glyph_height * scaleY.
     return RValue_makeReal((GMLReal) ((float) lineCount * TextUtils_lineStride(font) * font->scaleY));
@@ -11817,22 +11893,38 @@ static RValue builtin_collision_rectangle(VMContext* ctx, RValue* args, int32_t 
 
     Instance* self = ctx->currentInstance;
 
+    // No game callbacks run during this query, so the existing candidate order
+    // can be read directly without allocating/copying a reentrancy snapshot.
+    Instance* singleInstance = nullptr;
+    Instance** candidates = nullptr;
+    int32_t candidateCount = 0;
+    if (targetObjIndex >= 0 && INSTANCE_ID_BASE > targetObjIndex) {
+        if ((uint32_t) targetObjIndex < runner->dataWin->objt.count) {
+            candidates = runner->instancesByObject[targetObjIndex];
+            candidateCount = (int32_t) arrlen(candidates);
+        }
+    } else if (targetObjIndex == INSTANCE_ALL) {
+        candidates = runner->instances;
+        candidateCount = (int32_t) arrlen(candidates);
+    } else if (targetObjIndex >= INSTANCE_ID_BASE) {
+        singleInstance = hmget(runner->instancesById, targetObjIndex);
+        candidates = &singleInstance;
+        candidateCount = singleInstance != nullptr ? 1 : 0;
+    }
+
     int32_t resultId = INSTANCE_NOONE;
-    int32_t snapBase = Runner_pushInstancesForTarget(runner, targetObjIndex);
-    int32_t snapEnd  = (int32_t) arrlen(runner->instanceSnapshots);
-    for (int32_t snapIdx = snapBase; snapEnd > snapIdx; snapIdx++) {
-        Instance* inst = runner->instanceSnapshots[snapIdx];
+    for (int32_t i = 0; candidateCount > i; i++) {
+        Instance* inst = candidates[i];
         if (!inst->active) continue;
         if (notme && inst == self) continue;
 
         if (!Collision_rectOverlapsInstance(ctx->runner, inst, x1, y1, x2, y2)) continue;
 
-        InstanceBBox bbox = Collision_computeBBox(ctx->runner, inst);
-
         // Precise check if requested and sprite has precise masks
         if (prec != 0) {
             Sprite* spr = Collision_getSprite(ctx->dataWin, inst);
             if (Collision_hasFrameMasks(spr)) {
+                InstanceBBox bbox = Collision_computeBBox(ctx->runner, inst);
                 // Check if any pixel in the overlap region hits the mask
                 GMLReal iLeft   = GMLReal_fmax(x1, bbox.left);
                 GMLReal iRight  = GMLReal_fmin(x2, bbox.right);
@@ -11859,7 +11951,6 @@ static RValue builtin_collision_rectangle(VMContext* ctx, RValue* args, int32_t 
         resultId = inst->instanceId;
         break;
     }
-    Runner_popInstanceSnapshot(runner, snapBase);
 
     return RValue_makeReal((GMLReal) resultId);
 }
@@ -14907,6 +14998,51 @@ static RValue builtin_array_create(VMContext* ctx, RValue* args, int32_t argCoun
     return arr;
 }
 
+// array_create_ext(size, function) - calls function(index) for each array slot.
+static RValue builtin_array_create_ext(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (argCount < 2) return RValue_makeUndefined();
+
+    int32_t count = RValue_toInt32(args[0]);
+    if (count <= 0) return RValue_makeArray(GMLArray_create(ctx->dataWin->gen8.wadVersion, 0));
+
+    RValue arr = RValue_makeArray(GMLArray_create(ctx->dataWin->gen8.wadVersion, 0));
+#if IS_WAD17_OR_HIGHER_ENABLED
+    RValue callback = args[1];
+    if (callback.type != RVALUE_METHOD || callback.method == nullptr) {
+        logWarn("VM: array_create_ext expected a function callback\n");
+        return arr;
+    }
+
+    GMLMethod* method = callback.method;
+    Instance* savedInstance = ctx->currentInstance;
+    if (method->boundInstanceId > 0) {
+        Instance* bound = VM_findInstanceByTarget(ctx, method->boundInstanceId);
+        if (bound != nullptr) ctx->currentInstance = bound;
+    }
+
+    repeat(count, i) {
+        RValue indexArg = RValue_makeReal((GMLReal)i);
+        RValue result = RValue_makeUndefined();
+        if (method->builtin != nullptr) {
+            result = method->builtin(ctx, &indexArg, 1);
+        } else if (method->codeIndex >= 0 && (uint32_t)method->codeIndex < ctx->dataWin->code.count) {
+            result = VM_callCodeIndex(ctx, method->codeIndex, &indexArg, 1);
+        } else {
+            logWarn("VM: array_create_ext callback has invalid code index %d\n", method->codeIndex);
+            break;
+        }
+        GMLArray_setOnArrayRef(&arr, i, result);
+        RValue_free(&result);
+        if (ctx->exception != nullptr) break;
+    }
+    ctx->currentInstance = savedInstance;
+#else
+    (void)args;
+    logWarn("VM: array_create_ext callbacks require GMS 2.3+ method support\n");
+#endif
+    return arr;
+}
+
 // @@This@@ - GMS2 internal function returning the current instance's ID.
 // Emitted by the GMS2 compiler for expressions like `self` when used as a value.
 static RValue builtin_This(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
@@ -17356,6 +17492,7 @@ static RValue builtin_sprite_get_info(VMContext* ctx, RValue* args, int32_t argC
 void VMBuiltins_registerAll(VMContext* ctx) {
     requireMessage(!ctx->registeredBuiltinFunctions, "Attempting to register all VMBuiltins, but it was already registered!");
     ctx->registeredBuiltinFunctions = true;
+    BSVideo_registerBuiltins(ctx);
 
     const bool isGMS2 = DataWin_isVersionAtLeast(ctx->dataWin, 2, 0, 0, 0);
 
@@ -17692,6 +17829,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "array_delete", builtin_array_delete);
     VM_registerBuiltin(ctx, "array_insert", builtin_array_insert);
     VM_registerBuiltin(ctx, "array_create", builtin_array_create);
+    VM_registerBuiltin(ctx, "array_create_ext", builtin_array_create_ext);
 
     // Steam stubs
     VM_registerBuiltin(ctx, "steam_initialised", builtin_steam_initialised);

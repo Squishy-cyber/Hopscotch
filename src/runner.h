@@ -16,6 +16,17 @@
 #include "vm.h"
 #include "random.h"
 
+// Fixed memory cost per Runner; GML structs/global scopes retain the original
+// Instance size. Collisions replace a bucket and only affect cache hit rate.
+#define RUNNER_BBOX_CACHE_CAPACITY 256
+typedef struct {
+    InstanceBBox bbox;
+    float x, y, xscale, yscale, angle;
+    int32_t marginLeft, marginRight, marginTop, marginBottom, originX, originY;
+    uint32_t width, height, bboxMode;
+    bool compatibilityMode;
+} CollisionBBoxCacheEntry;
+
 // ===[ Event Type Constants ]===
 #define EVENT_CREATE     0
 #define EVENT_DESTROY    1
@@ -446,6 +457,7 @@ struct Runner {
     Renderer* renderer;
     FileSystem* fileSystem;
     AudioSystem* audioSystem;
+    struct BSVideo* video; // lazy FFmpeg playback state, null outside video scenes
     Room* currentRoom;
     int32_t currentRoomIndex;
     int32_t currentRoomOrderPosition;
@@ -504,6 +516,8 @@ struct Runner {
     bool usingAppSurface;
     int32_t applicationWidth;
     int32_t applicationHeight;
+    // Explicit CLI render lock, installed before game initialization scripts.
+    int32_t fixedRenderWidth, fixedRenderHeight;
     int32_t oldApplicationWidth;
     int32_t oldApplicationHeight;
     int32_t widescreenExtraWidth;
@@ -623,6 +637,7 @@ struct Runner {
 
     // GMS legacy (pre 2022.1) collision behavior: AABB overlap treats touching edges as overlap.
     bool collisionCompatibilityMode;
+    CollisionBBoxCacheEntry collisionBBoxCache[RUNNER_BBOX_CACHE_CAPACITY];
 
     // GameMaker surface "stack".
     int32_t surfaceStack[MAX_SURFACES];

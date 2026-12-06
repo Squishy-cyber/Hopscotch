@@ -12,6 +12,7 @@
 #include "miniaudio.h"
 
 #include "ma_audio_system.h"
+#include "ma_tremor_backend.h"
 #include "data_win.h"
 #include "utils.h"
 
@@ -86,11 +87,54 @@ static void maInit(AudioSystem* audio, DataWin* dataWin, FileSystem* fileSystem)
     ma->fileSystem = fileSystem;
 
     ma_engine_config config = ma_engine_config_init();
-    ma_result result = ma_engine_init(&config, &ma->engine);
+    ma_result result = bsEmbeddedVFSInit(&ma->embeddedVFS);
+    if (result != MA_SUCCESS) {
+        fprintf(stderr, "Audio: Failed to initialize embedded audio VFS (error %d)\n", result);
+        return;
+    }
+    if (ma->embeddedVFS.enabled) config.pResourceManagerVFS = (ma_vfs *)&ma->embeddedVFS;
+#if defined(BS_AUDIO_TREMOR)
+    /* Determine the device rate before configuring decoder resampling. The
+     * paused engine only stores this external manager pointer; no sound or
+     * resource-manager job exists until initialization has completed. */
+    config.noAutoStart = MA_TRUE;
+    config.pResourceManager = &ma->resourceManager;
+#endif
+    result = ma_engine_init(&config, &ma->engine);
     if (result != MA_SUCCESS) {
         fprintf(stderr, "Audio: Failed to initialize miniaudio engine (error %d)\n", result);
         return;
     }
+
+    ma->engineInitialized = true;
+#if defined(BS_AUDIO_TREMOR)
+    ma_resource_manager_config resources = ma_resource_manager_config_init();
+    resources.pLog = ma_engine_get_log(&ma->engine);
+    resources.decodedFormat = ma_format_f32;
+    resources.decodedChannels = 0;
+    resources.decodedSampleRate = ma_engine_get_sample_rate(&ma->engine);
+    resources.allocationCallbacks = config.allocationCallbacks;
+    resources.pVFS = config.pResourceManagerVFS;
+    resources.resampling = config.resourceManagerResampling;
+    bsAudioConfigureResourceManager(&resources);
+    result = ma_resource_manager_init(&resources, &ma->resourceManager);
+    if (result != MA_SUCCESS) {
+        fprintf(stderr, "Audio: Failed to initialize audio resource manager (error %d)\n", result);
+        ma_engine_uninit(&ma->engine);
+        ma->engineInitialized = false;
+        return;
+    }
+    ma->resourceManagerInitialized = true;
+    result = ma_engine_start(&ma->engine);
+    if (result != MA_SUCCESS) {
+        fprintf(stderr, "Audio: Failed to start miniaudio engine (error %d)\n", result);
+        ma_engine_uninit(&ma->engine);
+        ma->engineInitialized = false;
+        ma_resource_manager_uninit(&ma->resourceManager);
+        ma->resourceManagerInitialized = false;
+        return;
+    }
+#endif
 
     memset(ma->instances, 0, sizeof(ma->instances));
     ma->nextInstanceCounter = 0;
@@ -119,6 +163,12 @@ static void maDestroy(AudioSystem* audio) {
         }
     }
 
+    // Stop resource-manager workers before closing any lazy audio-group files.
+    if (ma->engineInitialized) ma_engine_uninit(&ma->engine);
+#if defined(BS_AUDIO_TREMOR)
+    if (ma->resourceManagerInitialized) ma_resource_manager_uninit(&ma->resourceManager);
+#endif
+
     // Free loaded audio groups. The main data.win is owned by the caller, so skip index 0.
     if (arrlen(ma->base.audioGroups) > 1) {
         for (int32_t i = 1; i < (int32_t) arrlen(ma->base.audioGroups); i++) {
@@ -127,7 +177,6 @@ static void maDestroy(AudioSystem* audio) {
     }
     arrfree(ma->base.audioGroups);
 
-    ma_engine_uninit(&ma->engine);
     free(ma);
 }
 
@@ -197,7 +246,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
 
     if (isStream) {
         // Stream audio: load from file path stored in stream entry
-        result = ma_sound_init_from_file(&ma->engine, streamPath, MA_SOUND_FLAG_ASYNC, nullptr, nullptr, &slot->maSound);
+        result = ma_sound_init_from_file(&ma->engine, streamPath, MA_SOUND_FLAG_ASYNC | MA_SOUND_FLAG_STREAM, nullptr, nullptr, &slot->maSound);
         if (result != MA_SUCCESS) {
             fprintf(stderr, "Audio: Failed to load stream file '%s' (error %d)\n", streamPath, result);
             return -1;
@@ -216,21 +265,42 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
                 return -1;
             }
 
-            AudioEntry* entry = &ma->base.audioGroups[sound->audioGroup]->audo.entries[sound->audioFile];
+            DataWin* audioGroup = ma->base.audioGroups[sound->audioGroup];
+            AudioEntry* entry = &audioGroup->audo.entries[sound->audioFile];
+            char rangePath[128];
+            if (entry->present && entry->data == nullptr &&
+                bsEmbeddedPath(&ma->embeddedVFS, audioGroup->lazyLoadFile, entry->dataOffset,
+                               entry->dataSize, rangePath, sizeof(rangePath))) {
+                /* Large embedded music uses the async resource-manager stream,
+                 * not a retained full-track AUDO allocation. */
+                result = ma_sound_init_from_file(&ma->engine, rangePath,
+                    MA_SOUND_FLAG_ASYNC | MA_SOUND_FLAG_STREAM, nullptr, nullptr, &slot->maSound);
+                if (result != MA_SUCCESS) {
+                    fprintf(stderr, "Audio: Failed to stream embedded sound '%s' (error %d)\n", sound->name, result);
+                    return -1;
+                }
+                slot->ownsDecoder = false;
+            } else {
+                DataWin_loadAudoIfNeeded(audioGroup, (uint32_t) sound->audioFile);
+                if (entry->data == nullptr || entry->dataSize == 0) {
+                    fprintf(stderr, "Audio: AUDO data unavailable for sound '%s'\n", sound->name);
+                    return -1;
+                }
 
-            ma_decoder_config decoderConfig = ma_decoder_config_init_default();
-            result = ma_decoder_init_memory(entry->data, entry->dataSize, &decoderConfig, &slot->decoder);
-            if (result != MA_SUCCESS) {
-                fprintf(stderr, "Audio: Failed to init decoder for '%s' (error %d)\n", sound->name, result);
-                return -1;
-            }
-            slot->ownsDecoder = true;
+                ma_decoder_config decoderConfig = bsAudioDecoderConfig();
+                result = ma_decoder_init_memory(entry->data, entry->dataSize, &decoderConfig, &slot->decoder);
+                if (result != MA_SUCCESS) {
+                    fprintf(stderr, "Audio: Failed to init decoder for '%s' (error %d)\n", sound->name, result);
+                    return -1;
+                }
+                slot->ownsDecoder = true;
 
-            result = ma_sound_init_from_data_source(&ma->engine, &slot->decoder, 0, nullptr, &slot->maSound);
-            if (result != MA_SUCCESS) {
-                fprintf(stderr, "Audio: Failed to init sound from decoder for '%s' (error %d)\n", sound->name, result);
-                ma_decoder_uninit(&slot->decoder);
-                return -1;
+                result = ma_sound_init_from_data_source(&ma->engine, &slot->decoder, 0, nullptr, &slot->maSound);
+                if (result != MA_SUCCESS) {
+                    fprintf(stderr, "Audio: Failed to init sound from decoder for '%s' (error %d)\n", sound->name, result);
+                    ma_decoder_uninit(&slot->decoder);
+                    return -1;
+                }
             }
         } else {
             // External audio: load from file
@@ -530,13 +600,13 @@ static void maSetTrackPosition(AudioSystem* audio, int32_t soundOrInstance, floa
     if (soundOrInstance >= SOUND_INSTANCE_ID_BASE) {
         SoundInstance* inst = findInstanceById(ma, soundOrInstance);
         if (inst != nullptr) {
-            ma_sound_seek_to_pcm_frame(&inst->maSound, (ma_uint64) (positionSeconds * 44100.0f));
+            ma_sound_seek_to_second(&inst->maSound, positionSeconds);
         }
     } else {
         repeat(MAX_SOUND_INSTANCES, i) {
             SoundInstance* inst = &ma->instances[i];
             if (inst->active && inst->soundIndex == soundOrInstance) {
-                ma_sound_seek_to_pcm_frame(&inst->maSound, (ma_uint64) (positionSeconds * 44100.0f));
+                ma_sound_seek_to_second(&inst->maSound, positionSeconds);
             }
         }
     }
@@ -583,13 +653,23 @@ static float maGetSoundLength(AudioSystem* audio, int32_t soundOrInstance) {
     ma_result decResult;
     if (inAudo) {
         if (0 > sound->audioFile || (uint32_t) sound->audioFile >= ma->base.audioGroups[sound->audioGroup]->audo.count) return 0.0f;
-        AudioEntry* entry = &ma->base.audioGroups[sound->audioGroup]->audo.entries[sound->audioFile];
-        ma_decoder_config decoderConfig = ma_decoder_config_init_default();
-        decResult = ma_decoder_init_memory(entry->data, entry->dataSize, &decoderConfig, &decoder);
+        DataWin* audioGroup = ma->base.audioGroups[sound->audioGroup];
+        AudioEntry* entry = &audioGroup->audo.entries[sound->audioFile];
+        ma_decoder_config decoderConfig = bsAudioDecoderConfig();
+        char rangePath[128];
+        if (entry->present && entry->data == nullptr &&
+            bsEmbeddedPath(&ma->embeddedVFS, audioGroup->lazyLoadFile, entry->dataOffset,
+                           entry->dataSize, rangePath, sizeof(rangePath))) {
+            /* Duration queries inspect the bounded header without loading music. */
+            decResult = ma_decoder_init_vfs((ma_vfs *)&ma->embeddedVFS, rangePath, &decoderConfig, &decoder);
+        } else {
+            DataWin_loadAudoIfNeeded(audioGroup, (uint32_t)sound->audioFile);
+            decResult = ma_decoder_init_memory(entry->data, entry->dataSize, &decoderConfig, &decoder);
+        }
     } else {
         char* path = resolveExternalPath(ma, sound);
         if (path == nullptr) return 0.0f;
-        ma_decoder_config decoderConfig = ma_decoder_config_init_default();
+        ma_decoder_config decoderConfig = bsAudioDecoderConfig();
         decResult = ma_decoder_init_file(path, &decoderConfig, &decoder);
         free(path);
     }
@@ -607,7 +687,17 @@ static float maGetSoundLength(AudioSystem* audio, int32_t soundOrInstance) {
 
 static void maSetMasterGain(AudioSystem* audio, float gain) {
     MaAudioSystem* ma = (MaAudioSystem*) audio;
-    ma_engine_set_volume(&ma->engine, gain);
+    ma->masterGain = gain;
+    ma_engine_set_volume(&ma->engine, gain * ma->listenerGains[0]);
+}
+
+static void maSetMasterGainForListener(AudioSystem* audio, float gain, int32_t id) {
+    MaAudioSystem* ma = (MaAudioSystem*) audio;
+    if (id < 0 || id >= MAX_LISTENERS) return;
+    ma->listenerGains[id] = gain;
+    // All sounds currently route to the default listener. Keep its gain separate
+    // from the global master so changing either preserves the other setting.
+    if (id == 0) ma_engine_set_volume(&ma->engine, ma->masterGain * gain);
 }
 
 static void maSetChannelCount(MAYBE_UNUSED AudioSystem* audio, MAYBE_UNUSED int32_t count) {
@@ -629,8 +719,12 @@ static void maGroupLoad(AudioSystem* audio, int32_t groupIndex) {
 
         DataWinParserOptions options = {0};
         options.parseAudo = true;
-        DataWin *audioGroup = DataWin_parse(((MaAudioSystem*)audio)->fileSystem->vtable->resolvePath(((MaAudioSystem*)audio)->fileSystem, buf), options);
-        arrput(audio->audioGroups, audioGroup);
+        options.lazyLoadAudio = ((MaAudioSystem*)audio)->embeddedVFS.enabled;
+        char* resolved = fileSystem->vtable->resolvePath(fileSystem, buf);
+        if (resolved == nullptr) return;
+        DataWin *audioGroup = DataWin_parse(resolved, options);
+        free(resolved);
+        if (audioGroup != nullptr) arrput(audio->audioGroups, audioGroup);
     }
 }
 
@@ -711,6 +805,8 @@ static AudioSystemVtable maAudioSystemVtable;
 
 MaAudioSystem* MaAudioSystem_create(DataWin* dataWin) {
     MaAudioSystem* ma = safeCalloc(1, sizeof(MaAudioSystem));
+    ma->masterGain = 1.0f;
+    repeat(MAX_LISTENERS, i) ma->listenerGains[i] = 1.0f;
     maAudioSystemVtable.init = maInit;
     maAudioSystemVtable.destroy = maDestroy;
     maAudioSystemVtable.update = maUpdate;
@@ -732,6 +828,7 @@ MaAudioSystem* MaAudioSystem_create(DataWin* dataWin) {
     maAudioSystemVtable.setTrackPosition = maSetTrackPosition;
     maAudioSystemVtable.getSoundLength = maGetSoundLength;
     maAudioSystemVtable.setMasterGain = maSetMasterGain;
+    maAudioSystemVtable.setMasterGainForListener = maSetMasterGainForListener;
     maAudioSystemVtable.setChannelCount = maSetChannelCount;
     maAudioSystemVtable.groupLoad = maGroupLoad;
     maAudioSystemVtable.groupIsLoaded = maGroupIsLoaded;
