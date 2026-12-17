@@ -49,7 +49,7 @@ Pizza tower 2019 demo: Works just fine aside from slowdown. Sometimes the layers
 
 AM2R and Sonic.exe: Currently untested, but should work
 
-Other: May work, but don't expect full compatibility. If you want that, try a build of butterscotch from 4 months ago and see if it works first.
+Other: May work, but don't expect full compatibility. If you want to test quicker, try a build of butterscotch from 4 months ago and see if it works there first.
 
 
 
